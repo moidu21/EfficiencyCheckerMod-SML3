@@ -22,7 +22,7 @@ public:
 	static void GetEfficiencyCheckerConfiguration
 	(
 		UPARAM(DisplayName = "Auto Update") bool& out_autoUpdate,
-		UPARAM(DisplayName = "Log Level") int& out_logLevel,
+		UPARAM(DisplayName = "Log Level") int32& out_logLevel,
 		UPARAM(DisplayName = "Auto Update Timeout") float& out_autoUpdateTimeout,
 		UPARAM(DisplayName = "Auto Updat Distance") float& out_autoUpdateDistance
 	);
@@ -31,7 +31,7 @@ public:
 	static bool IsAutoUpdateEnabled();
 
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "EfficiencyCheckerConfiguration")
-	static int GetLogLevelECM();
+	static int32 GetLogLevelECM();
 
 	UFUNCTION(BlueprintCallable, BlueprintPure, Category = "EfficiencyCheckerConfiguration")
 	static float GetAutoUpdateTimeout();

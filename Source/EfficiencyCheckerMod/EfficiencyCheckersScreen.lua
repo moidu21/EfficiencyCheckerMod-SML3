@@ -56,41 +56,48 @@ function updateChecker()
 	gpu:flush()
 
 	gpu:setText(0,0,"Name")
-	gpu:setText(w-26,0,"Input")
-	gpu:setText(w-16,0,"Limit")
-	gpu:setText(w-7,0,"Output")
+	gpu:setText(w-29,0,"Input")
+	gpu:setText(w-19,0,"Limit")
+	gpu:setText(w-9,0,"Output")
 
 	for _,checker in pairs(checkers) do
 		gpu:setText(0,line, "- " .. checker.nick)
 
 		checker:updateBuilding()
+		local sinkDetected = checker:isSinkDetected()
 
 		if checker:isCustomInjectedInput() then
 		   setBlueBG()
-		elseif roungDigits(checker:injectedInput()) == roungDigits(checker:requiredOutput()) then
+		elseif not sinkDetected and roungDigits(checker:injectedInput()) == roungDigits(checker:requiredOutput()) then
 			setGreenBG()
-		elseif roungDigits(checker:injectedInput()) < roungDigits(checker:requiredOutput()) then
+		elseif not sinkDetected and roungDigits(checker:injectedInput()) < roungDigits(checker:requiredOutput()) then
 			setRedBG()
 		elseif roungDigits(checker:injectedInput()) > roungDigits(checker:limitedThroughput()) then
 			setYellowBG()
 		end
-		gpu:setText(w-30,line, string.format("%9g", math.floor(checker:injectedInput() * 100) / 100))
+		gpu:setText(w-33,line, string.format("%9g", math.floor(checker:injectedInput() * 100) / 100))
 		gpu:setBackground(0,0,0,1)
 
-		if roungDigits(checker:limitedThroughput()) == roungDigits(checker:requiredOutput()) then
+		if not sinkDetected and roungDigits(checker:limitedThroughput()) == roungDigits(checker:requiredOutput()) then
 			setGreenBG()
-		elseif roungDigits(checker:limitedThroughput()) < roungDigits(checker:requiredOutput()) then
+		elseif not sinkDetected and roungDigits(checker:limitedThroughput()) < roungDigits(checker:requiredOutput()) then
 			setRedBG()
 		end
-		gpu:setText(w-20,line, string.format("%9g", math.floor(checker:limitedThroughput() * 100) / 100))
+		gpu:setText(w-23,line, string.format("%9g", math.floor(checker:limitedThroughput() * 100) / 100))
 		gpu:setBackground(0,0,0,1)
 
-		if checker:isCustomRequiredOutput() then
+		if sinkDetected then
+			setYellowBG()
+		elseif checker:isCustomRequiredOutput() then
 		   setBlueBG()
 		elseif roungDigits(checker:injectedInput()) == roungDigits(checker:requiredOutput()) and roungDigits(checker:limitedThroughput()) == roungDigits(checker:requiredOutput()) then
 			setGreenBG()
 		end
-		gpu:setText(w-10,line, string.format("%9g", math.floor(checker:requiredOutput() * 100) / 100))
+		if sinkDetected then
+			gpu:setText(w-13,line, "Sink detected")
+		else
+			gpu:setText(w-13,line, string.format("%13g", math.floor(checker:requiredOutput() * 100) / 100))
+		end
 		gpu:setBackground(0,0,0,1)
 
 		line = line + 1

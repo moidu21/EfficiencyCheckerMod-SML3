@@ -2,11 +2,15 @@
 // ReSharper disable CommentTypo
 
 #include "EfficiencyCheckerBuilding.h"
+#include "EfficiencyCheckerUpdateSubsystem.h"
 
-#include "Buildables/FGBuildableConveyorBelt.h"
+#include "Buildables/FGBuildableConveyorBase.h"
+#include "Buildables/FGBuildableFactorySimpleProducer.h"
 #include "Buildables/FGBuildableManufacturer.h"
 #include "Buildables/FGBuildablePipeline.h"
 #include "Buildables/FGBuildablePipelineAttachment.h"
+#include "Buildables/FGBuildableResourceExtractor.h"
+#include "Buildables/FGBuildableResourceSink.h"
 #include "Buildables/FGBuildableSplitterSmart.h"
 #include "Components/WidgetComponent.h"
 #include "EfficiencyCheckerRCO.h"
@@ -28,8 +32,73 @@
 #include "Util/EfficiencyCheckerConfiguration.h"
 
 #ifndef OPTIMIZE
-#pragma optimize("", off)
+UE_DISABLE_OPTIMIZATION_SHIP
 #endif
+
+namespace
+{
+	struct FFluidProducerNetworkCache
+	{
+		TWeakObjectPtr<UWorld> World;
+		float RebuiltAt = -TNumericLimits<float>::Max();
+		TMap<int32, TArray<TWeakObjectPtr<UFGPipeConnectionComponent>>> ProducerConnectionsByNetwork;
+	};
+
+	FFluidProducerNetworkCache FluidProducerNetworkCache;
+
+	void RefreshFluidProducerNetworkCache(UWorld* world, AFGBuildableSubsystem* buildableSubsystem)
+	{
+		if (!IsValid(world) || !IsValid(buildableSubsystem))
+		{
+			return;
+		}
+
+		const float now = world->GetTimeSeconds();
+		if (FluidProducerNetworkCache.World.Get() == world &&
+			now >= FluidProducerNetworkCache.RebuiltAt &&
+			now - FluidProducerNetworkCache.RebuiltAt < 2.0f)
+		{
+			return;
+		}
+
+		FluidProducerNetworkCache.World = world;
+		FluidProducerNetworkCache.RebuiltAt = now;
+		FluidProducerNetworkCache.ProducerConnectionsByNetwork.Empty();
+
+		for (AFGBuildable* buildable : buildableSubsystem->GetAllBuildablesRef())
+		{
+			if (!IsValid(buildable))
+			{
+				continue;
+			}
+
+			const bool isDedicatedProducer =
+				Cast<AFGBuildableResourceExtractor>(buildable) != nullptr ||
+				Cast<AFGBuildableFactorySimpleProducer>(buildable) != nullptr;
+			const bool isManufacturer = Cast<AFGBuildableManufacturer>(buildable) != nullptr;
+			if (!isDedicatedProducer && !isManufacturer)
+			{
+				continue;
+			}
+
+			TInlineComponentArray<UFGPipeConnectionComponent*> pipeConnections(buildable);
+			for (UFGPipeConnectionComponent* pipeConnection : pipeConnections)
+			{
+				if (!IsValid(pipeConnection) ||
+					(!isDedicatedProducer && pipeConnection->GetPipeConnectionType() != EPipeConnectionType::PCT_PRODUCER))
+				{
+					continue;
+				}
+
+				const int32 networkId = pipeConnection->GetPipeNetworkID();
+				if (networkId != INDEX_NONE)
+				{
+					FluidProducerNetworkCache.ProducerConnectionsByNetwork.FindOrAdd(networkId).Add(pipeConnection);
+				}
+			}
+		}
+	}
+}
 
 // Sets default values
 AEfficiencyCheckerBuilding::AEfficiencyCheckerBuilding()
@@ -163,9 +232,17 @@ void AEfficiencyCheckerBuilding::BeginPlay()
 
 void AEfficiencyCheckerBuilding::EndPlay(const EEndPlayReason::Type endPlayReason)
 {
-	Super::EndPlay(endPlayReason);
+	if (UEfficiencyCheckerUpdateSubsystem* Scheduler = UEfficiencyCheckerUpdateSubsystem::Get(this))
+	{
+		Scheduler->Cancel(this);
+	}
 
-	if (AEfficiencyCheckerLogic::singleton)
+	// Do not leave Blueprint widgets (or any other listener) attached to an
+	// Efficiency Checker which is being destroyed. A stale listener can make
+	// ProcessMulticastDelegate enter an invalid Blueprint callback.
+	OnUpdateItem.Clear();
+
+	if (AEfficiencyCheckerLogic::singleton.IsValid())
 	{
 		EC_LOG_Display_Condition(*getTagName(), TEXT("Removing from list!"));
 
@@ -214,8 +291,10 @@ void AEfficiencyCheckerBuilding::EndPlay(const EEndPlayReason::Type endPlayReaso
 
 					auto newPipe = AFGBuildablePipeline::Merge(pipelines);
 
-					auto pipeSubsystem = AFGPipeSubsystem::Get(GetWorld());
-					pipeSubsystem->TrySetNetworkFluidDescriptor(pipeConnection1->GetPipeNetworkID(), fluidType);
+					if (AFGPipeSubsystem* PipeSubsystem = AFGPipeSubsystem::Get(GetWorld()))
+					{
+						PipeSubsystem->TrySetNetworkFluidDescriptor(pipeConnection1->GetPipeNetworkID(), fluidType);
+					}
 				}
 			}
 
@@ -232,6 +311,8 @@ void AEfficiencyCheckerBuilding::EndPlay(const EEndPlayReason::Type endPlayReaso
 		pendingBuildables.Empty();
 		connectedBuildables.Empty();
 	}
+
+	Super::EndPlay(endPlayReason);
 }
 
 void AEfficiencyCheckerBuilding::Tick(float dt)
@@ -247,6 +328,11 @@ void AEfficiencyCheckerBuilding::Tick(float dt)
 
 		if (doUpdateItem)
 		{
+			// This is the one initial snapshot for a checker restored from a save.
+			// Clear the flag before broadcasting so a later, unrelated wake-up of
+			// the actor performs a real recalculation instead of resending stale data.
+			doUpdateItem = false;
+			MarkDisplaySnapshotDirty();
 			UpdateItem(
 				injectedInput,
 				limitedThroughput,
@@ -399,6 +485,7 @@ void AEfficiencyCheckerBuilding::Server_SetCustomInjectedInput(bool enabled, flo
 	{
 		customInjectedInput = enabled;
 		injectedInput = customInjectedInput ? value : 0;
+		MarkDisplaySnapshotDirty();
 	}
 }
 
@@ -426,6 +513,7 @@ void AEfficiencyCheckerBuilding::Server_SetCustomRequiredOutput(bool enabled, fl
 	{
 		customRequiredOutput = enabled;
 		requiredOutput = customRequiredOutput ? value : 0;
+		MarkDisplaySnapshotDirty();
 	}
 }
 
@@ -452,6 +540,7 @@ void AEfficiencyCheckerBuilding::Server_SetAutoUpdateMode(EAutoUpdateType in_aut
 	if (HasAuthority())
 	{
 		this->autoUpdateMode = in_autoUpdateMode;
+		MarkDisplaySnapshotDirty();
 	}
 }
 
@@ -478,6 +567,7 @@ void AEfficiencyCheckerBuilding::Server_SetMachineStatusIncludeType(int32 in_mac
 	if (HasAuthority())
 	{
 		this->machineStatusIncludeType = in_machineStatusIncludeType;
+		MarkDisplaySnapshotDirty();
 	}
 }
 
@@ -503,11 +593,16 @@ void AEfficiencyCheckerBuilding::Server_UpdateBuilding(AFGBuildable* newBuildabl
 {
 	if (!IsInGameThread())
 	{
+		const TWeakObjectPtr<AEfficiencyCheckerBuilding> WeakThis(this);
+		const TWeakObjectPtr<AFGBuildable> WeakBuildable(newBuildable);
 		AsyncTask(
 			ENamedThreads::GameThread,
-			[this, newBuildable]()
+			[WeakThis, WeakBuildable]()
 			{
-				Server_UpdateBuilding(newBuildable);
+				if (AEfficiencyCheckerBuilding* StrongThis = WeakThis.Get())
+				{
+					StrongThis->Server_UpdateBuilding(WeakBuildable.Get());
+				}
 			}
 			);
 
@@ -569,13 +664,31 @@ void AEfficiencyCheckerBuilding::UpdateBuildings(AFGBuildable* newBuildable)
 		//}
 	}
 
-	// Update all EfficiencyCheckerBuildings
-	FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
-
-	// Trigger all buildings
-	for (auto efficiencyBuilding : AEfficiencyCheckerLogic::singleton->allEfficiencyBuildings)
+	if (!AEfficiencyCheckerLogic::singleton.IsValid())
 	{
-		efficiencyBuilding->UpdateBuilding(newBuildable);
+		return;
+	}
+
+	TArray<TWeakObjectPtr<AEfficiencyCheckerBuilding>> efficiencyBuildings;
+	{
+		FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
+		for (const auto& efficiencyBuilding : AEfficiencyCheckerLogic::singleton->allEfficiencyBuildings)
+		{
+			if (IsValid(efficiencyBuilding))
+			{
+				efficiencyBuildings.Add(efficiencyBuilding.Get());
+			}
+		}
+	}
+
+	// Trigger outside the shared lock: UpdateBuilding can start work that takes the
+	// same lock again.
+	for (const auto& efficiencyBuilding : efficiencyBuildings)
+	{
+		if (efficiencyBuilding.IsValid())
+		{
+			efficiencyBuilding->UpdateBuilding(newBuildable);
+		}
 	}
 
 	EC_LOG_Display_Condition(TEXT("===="));
@@ -596,6 +709,7 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 )
 {
 	EC_LOG_Display_Condition(*getTagName(), *getTagName(), TEXT("GetConnectedProduction"));
+	sinkDetected = false;
 
 	CollectSettings collectSettings;
 	collectSettings.SetLimitedThroughputPtr(&out_limitedThroughput);
@@ -613,6 +727,7 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 
 	UFGConnectionComponent* inputConnector = nullptr;
 	UFGConnectionComponent* outputConnector = nullptr;
+	TSet<int32> fluidNetworkIds;
 
 	// TSet<TSubclassOf<UFGItemDescriptor>> restrictedItems;
 
@@ -621,6 +736,17 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 	collectSettings.SetOverflow(false);
 
 	auto commonInfoSubsystem = ACommonInfoSubsystem::Get(GetWorld());
+	if (!IsValid(commonInfoSubsystem))
+	{
+		collectSettings.SetOverflow(true);
+		return;
+	}
+
+	if (AEfficiencyCheckerConfiguration::configuration.logicVersion < 2 && !AEfficiencyCheckerLogic::singleton.IsValid())
+	{
+		collectSettings.SetOverflow(true);
+		return;
+	}
 
 	if (innerPipelineAttachment)
 	{
@@ -639,6 +765,13 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 
 			// Do not use itself as the starting location
 			auto otherPipeConnection = pipeConnection->GetConnection();
+			if (auto typedOtherPipeConnection = Cast<UFGPipeConnectionComponent>(otherPipeConnection))
+			{
+				if (typedOtherPipeConnection->GetPipeNetworkID() != INDEX_NONE)
+				{
+					fluidNetworkIds.Add(typedOtherPipeConnection->GetPipeNetworkID());
+				}
+			}
 
 			outputConnector = inputConnector = otherPipeConnection;
 
@@ -660,7 +793,6 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 
 			fluidItem = pipeConnection->GetFluidDescriptor();
 
-			break;
 		}
 
 		if (fluidItem)
@@ -689,8 +821,27 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 			anchorPoint.Z
 			);
 
-		AFGBuildableConveyorBelt* currentConveyor = nullptr;
+		AFGBuildableConveyorBase* currentConveyor = nullptr;
 		FVector currenNearestCoord;
+
+		auto SetCurrentConveyor = [this, &currentConveyor, &inputConnector, &outputConnector, &initialThroughtputLimit](AFGBuildableConveyorBase* Conveyor)
+		{
+			if (!IsValid(Conveyor))
+			{
+				return;
+			}
+
+			currentConveyor = Conveyor;
+			conveyorToMonitor = Conveyor;
+			inputConnector = Conveyor->GetConnection0();
+			outputConnector = Conveyor->GetConnection1();
+			initialThroughtputLimit = AEfficiencyCheckerLogic::getConveyorThroughput(Conveyor);
+		};
+
+		if (IsValid(conveyorToMonitor))
+		{
+			SetCurrentConveyor(conveyorToMonitor.Get());
+		}
 
 		// TArray<AActor*> allBelts;
 		//
@@ -724,7 +875,12 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 
 		for (const auto& hit : hits)
 		{
-			auto conveyor = Cast<AFGBuildableConveyorBelt>(hit.GetActor());
+			if (currentConveyor)
+			{
+				break;
+			}
+
+			auto conveyor = Cast<AFGBuildableConveyorBase>(hit.GetActor());
 			if (!conveyor)
 			{
 				continue;
@@ -775,11 +931,7 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 						);
 				}
 
-				currentConveyor = conveyor;
-				inputConnector = conveyor->GetConnection0();
-				outputConnector = conveyor->GetConnection1();
-
-				initialThroughtputLimit = conveyor->GetSpeed() / 2;
+				SetCurrentConveyor(conveyor);
 			}
 		}
 
@@ -867,7 +1019,7 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 					commonInfoSubsystem->anyUndefinedItemDescriptors.Contains(item)
 					)
 				{
-					continue;;
+					continue;
 				}
 
 				collectSettings.GetCurrentFilter().allowedFiltered = true;
@@ -964,6 +1116,14 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 				}
 
 				currentPipe = pipe;
+				if (pipe->GetPipeConnection0()->GetPipeNetworkID() != INDEX_NONE)
+				{
+					fluidNetworkIds.Add(pipe->GetPipeConnection0()->GetPipeNetworkID());
+				}
+				if (pipe->GetPipeConnection1()->GetPipeNetworkID() != INDEX_NONE)
+				{
+					fluidNetworkIds.Add(pipe->GetPipeConnection1()->GetPipeNetworkID());
+				}
 				if (pipe->GetPipeConnection0()->IsConnected())
 				{
 					outputConnector = inputConnector = pipe->GetPipeConnection0();
@@ -1102,13 +1262,70 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 	{
 		if (inputConnector)
 		{
+			if (auto inputPipeConnection = Cast<UFGPipeConnectionComponent>(inputConnector))
+			{
+				if (inputPipeConnection->GetPipeNetworkID() != INDEX_NONE)
+				{
+					fluidNetworkIds.Add(inputPipeConnection->GetPipeNetworkID());
+				}
+			}
+
 			collectSettings.SetConnector(inputConnector);
 			collectSettings.SetLimitedThroughput(limitedThroughputIn);
 
 			AEfficiencyCheckerLogic2::collectInput(commonInfoSubsystem, collectSettings);
 
+			// The pipe subsystem's network id is authoritative even when a long saved
+			// network contains a missing direct component pointer. If the physical walk
+			// found no producer, query a short-lived shared index of fluid producers.
+			// The cache is rebuilt at most once every two seconds for all checkers, so
+			// hundreds of checkers do not each scan every buildable in the world.
+			if (!customInjectedInput &&
+				!collectSettings.GetOverflow() &&
+				collectSettings.GetInjectedInputTotal() <= KINDA_SMALL_NUMBER &&
+				!fluidNetworkIds.IsEmpty())
+			{
+				RefreshFluidProducerNetworkCache(GetWorld(), collectSettings.GetBuildableSubsystem());
+
+				int32 producerPortCount = 0;
+				for (const int32 networkId : fluidNetworkIds)
+				{
+					const auto* producerConnections =
+						FluidProducerNetworkCache.ProducerConnectionsByNetwork.Find(networkId);
+					if (!producerConnections)
+					{
+						continue;
+					}
+
+					for (const TWeakObjectPtr<UFGPipeConnectionComponent>& weakProducerConnection : *producerConnections)
+					{
+						UFGPipeConnectionComponent* producerConnection = weakProducerConnection.Get();
+						if (!IsValid(producerConnection))
+						{
+							continue;
+						}
+
+						++producerPortCount;
+						CollectSettings producerSettings(collectSettings);
+						producerSettings.SetConnector(producerConnection, true);
+						producerSettings.SetLimitedThroughput(limitedThroughputIn, true);
+						producerSettings.SetLevel(0, true);
+						producerSettings.SetIndent(TEXT("        "), true);
+						AEfficiencyCheckerLogic2::collectInput(commonInfoSubsystem, producerSettings);
+					}
+				}
+
+				EC_LOG_Display_Condition(
+					*getTagName(),
+					TEXT("Network-id producer fallback: networks="), fluidNetworkIds.Num(),
+					TEXT(" producerPorts="), producerPortCount,
+					TEXT(" injected="), collectSettings.GetInjectedInputTotal(), TEXT(" m³/min")
+					);
+			}
+
 			limitedThroughputIn = collectSettings.GetLimitedThroughput();
 			out_injectedInput = collectSettings.GetInjectedInputTotal();
+
 		}
 
 		if (outputConnector && !collectSettings.GetOverflow())
@@ -1217,6 +1434,19 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 		}
 	}
 
+	// The Sink is an unlimited consumer, so it has no meaningful numerical
+	// Required Output. Keep the normal numeric value intact and expose a
+	// dedicated state for UI code instead.
+	for (const auto& seenActor : collectSettings.GetSeenActors())
+	{
+		if (IsValid(seenActor.first) && Cast<AFGBuildableResourceSink>(seenActor.first))
+		{
+			sinkDetected = true;
+			connected.Add(Cast<AFGBuildable>(seenActor.first));
+			break;
+		}
+	}
+
 	out_limitedThroughput = FMath::Min(limitedThroughputIn, limitedThroughputOut);
 
 	EC_LOG_Display_Condition(TEXT("===="));
@@ -1279,19 +1509,23 @@ void AEfficiencyCheckerBuilding::Server_UpdateConnectedProduction
 {
 	if (!IsInGameThread())
 	{
+		const TWeakObjectPtr<AEfficiencyCheckerBuilding> WeakThis(this);
 		AsyncTask(
 			ENamedThreads::GameThread,
-			[=, this]()
+			[WeakThis, keepCustomInput, hasCustomInjectedInput, in_customInjectedInput, keepCustomOutput, hasCustomRequiredOutput, in_customRequiredOutput, includeProductionDetails]()
 			{
-				Server_UpdateConnectedProduction(
-					keepCustomInput,
-					hasCustomInjectedInput,
-					in_customInjectedInput,
-					keepCustomOutput,
-					hasCustomRequiredOutput,
-					in_customRequiredOutput,
-					includeProductionDetails
-					);
+				if (AEfficiencyCheckerBuilding* StrongThis = WeakThis.Get())
+				{
+					StrongThis->Server_UpdateConnectedProduction(
+						keepCustomInput,
+						hasCustomInjectedInput,
+						in_customInjectedInput,
+						keepCustomOutput,
+						hasCustomRequiredOutput,
+						in_customRequiredOutput,
+						includeProductionDetails
+						);
+				}
 			}
 			);
 
@@ -1300,13 +1534,58 @@ void AEfficiencyCheckerBuilding::Server_UpdateConnectedProduction
 
 	if (HasAuthority())
 	{
-		EC_LOG_Display_Condition(*getTagName(), TEXT("Server_UpdateConnectedProduction"));
+		FEfficiencyCheckerUpdateRequest Request;
+		Request.KeepCustomInput = keepCustomInput;
+		Request.HasCustomInjectedInput = hasCustomInjectedInput;
+		Request.CustomInjectedInput = in_customInjectedInput;
+		Request.KeepCustomOutput = keepCustomOutput;
+		Request.HasCustomRequiredOutput = hasCustomRequiredOutput;
+		Request.CustomRequiredOutput = in_customRequiredOutput;
+		Request.IncludeProductionDetails = includeProductionDetails;
+
+		if (UEfficiencyCheckerUpdateSubsystem* Scheduler = UEfficiencyCheckerUpdateSubsystem::Get(this))
+		{
+			Scheduler->Enqueue(this, Request);
+		}
+		else
+		{
+			ExecuteScheduledUpdate(
+				keepCustomInput,
+				hasCustomInjectedInput,
+				in_customInjectedInput,
+				keepCustomOutput,
+				hasCustomRequiredOutput,
+				in_customRequiredOutput,
+				includeProductionDetails);
+		}
+	}
+	else
+	{
+		EC_LOG_Display_Condition(*getTagName(), TEXT("Server_UpdateConnectedProduction - no authority"));
+	}
+}
+
+void AEfficiencyCheckerBuilding::ExecuteScheduledUpdate
+(
+	const bool keepCustomInput,
+	const bool hasCustomInjectedInput,
+	float in_customInjectedInput,
+	const bool keepCustomOutput,
+	const bool hasCustomRequiredOutput,
+	float in_customRequiredOutput,
+	bool includeProductionDetails
+)
+{
+	if (HasAuthority())
+	{
+		EC_LOG_Display_Condition(*getTagName(), TEXT("ExecuteScheduledUpdate"));
 
 		limitedThroughput = 0;
 
-		const TSet<AFGBuildable*> connectionsToUnbind(connectedBuildables);
+		const TSet<TObjectPtr<AFGBuildable>> connectionsToUnbind(connectedBuildables);
 
 		connectedBuildables.Empty();
+		TSet<AFGBuildable*> newConnectedBuildables;
 
 		if (!keepCustomInput)
 		{
@@ -1353,12 +1632,20 @@ void AEfficiencyCheckerBuilding::Server_UpdateConnectedProduction
 			limitedThroughput,
 			tempRequiredOutput,
 			injectedItemsSet,
-			connectedBuildables,
+			newConnectedBuildables,
 			producers,
 			consumers,
 			overflow,
 			includeProductionDetails
 			);
+
+		for (AFGBuildable* ConnectedBuildable : newConnectedBuildables)
+		{
+			if (IsValid(ConnectedBuildable))
+			{
+				connectedBuildables.Add(ConnectedBuildable);
+			}
+		}
 
 		if (!customInjectedInput)
 		{
@@ -1370,6 +1657,27 @@ void AEfficiencyCheckerBuilding::Server_UpdateConnectedProduction
 		}
 
 		injectedItems = injectedItemsSet.Array();
+
+		// Some modded connections can temporarily expose an inventory entry whose
+		// descriptor class is null. Never replicate that value to the popup: its
+		// Blueprint ultimately asks the descriptor for its display name.
+		const int32 removedInvalidInjectedItems = injectedItems.RemoveAll(
+			[](const TSubclassOf<UFGItemDescriptor>& itemClass)
+			{
+				return !IsValid(itemClass.Get());
+			}
+		);
+
+		if (removedInvalidInjectedItems > 0)
+		{
+			UE_LOG(
+				LogEfficiencyChecker,
+				Warning,
+				TEXT("%s: ignored %d injected item(s) with a null descriptor class"),
+				*GetName(),
+				removedInvalidInjectedItems
+			);
+		}
 
 		lastUpdated = GetWorld()->GetTimeSeconds();
 		updateRequested = 0;
@@ -1393,37 +1701,57 @@ void AEfficiencyCheckerBuilding::Server_UpdateConnectedProduction
 			addOnSortRulesChangedDelegateBindings(bindingsToAdd);
 		}
 
-		UpdateItem(injectedInput, limitedThroughput, requiredOutput, injectedItems, producers, consumers, overflow);
+		MarkDisplaySnapshotDirty();
+
+		// Send the Sink state in the same display snapshot as the displayed
+		// values. Property replication may otherwise reach a client after
+		// UpdateItem, causing the widget to refresh while sinkDetected is still
+		// false. The public event keeps its existing Blueprint signature.
+		UpdateItem(
+			injectedInput,
+			limitedThroughput,
+			sinkDetected ? -1.0f : requiredOutput,
+			injectedItems,
+			producers,
+			consumers,
+			overflow
+			);
 	}
 	else
 	{
-		EC_LOG_Display_Condition(*getTagName(), TEXT("Server_UpdateConnectedProduction - no authority"));
+		EC_LOG_Display_Condition(*getTagName(), TEXT("ExecuteScheduledUpdate - no authority"));
 	}
 
 	EC_LOG_Display_Condition(TEXT("===="));
 }
 
-void AEfficiencyCheckerBuilding::addOnDestroyBindings(const TSet<AFGBuildable*>& buildings)
+void AEfficiencyCheckerBuilding::addOnDestroyBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings)
 {
-	for (auto building : buildings)
+	for (const TObjectPtr<AFGBuildable>& building : buildings)
 	{
-		AddOnDestroyBinding(building);
+		if (IsValid(building))
+		{
+			AddOnDestroyBinding(building.Get());
+		}
 	}
 }
 
-void AEfficiencyCheckerBuilding::removeOnDestroyBindings(const TSet<AFGBuildable*>& buildings)
+void AEfficiencyCheckerBuilding::removeOnDestroyBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings)
 {
-	for (auto building : buildings)
+	for (const TObjectPtr<AFGBuildable>& building : buildings)
 	{
-		RemoveOnDestroyBinding(building);
+		if (IsValid(building))
+		{
+			RemoveOnDestroyBinding(building.Get());
+		}
 	}
 }
 
-void AEfficiencyCheckerBuilding::addOnSortRulesChangedDelegateBindings(const TSet<AFGBuildable*>& buildings)
+void AEfficiencyCheckerBuilding::addOnSortRulesChangedDelegateBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings)
 {
-	for (auto building : buildings)
+	for (const TObjectPtr<AFGBuildable>& building : buildings)
 	{
-		const auto smart = Cast<AFGBuildableSplitterSmart>(building);
+		const auto smart = Cast<AFGBuildableSplitterSmart>(building.Get());
 		if (smart)
 		{
 			AddOnSortRulesChangedDelegateBinding(smart);
@@ -1431,11 +1759,11 @@ void AEfficiencyCheckerBuilding::addOnSortRulesChangedDelegateBindings(const TSe
 	}
 }
 
-void AEfficiencyCheckerBuilding::removeOnSortRulesChangedDelegateBindings(const TSet<AFGBuildable*>& buildings)
+void AEfficiencyCheckerBuilding::removeOnSortRulesChangedDelegateBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings)
 {
-	for (auto building : buildings)
+	for (const TObjectPtr<AFGBuildable>& building : buildings)
 	{
-		const auto smart = Cast<AFGBuildableSplitterSmart>(building);
+		const auto smart = Cast<AFGBuildableSplitterSmart>(building.Get());
 		if (smart)
 		{
 			RemoveOnSortRulesChangedDelegateBinding(smart);
@@ -1443,11 +1771,11 @@ void AEfficiencyCheckerBuilding::removeOnSortRulesChangedDelegateBindings(const 
 	}
 }
 
-void AEfficiencyCheckerBuilding::addOnRecipeChangedBindings(const TSet<AFGBuildable*>& buildings)
+void AEfficiencyCheckerBuilding::addOnRecipeChangedBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings)
 {
-	for (auto building : buildings)
+	for (const TObjectPtr<AFGBuildable>& building : buildings)
 	{
-		const auto manufacturer = Cast<AFGBuildableManufacturer>(building);
+		const auto manufacturer = Cast<AFGBuildableManufacturer>(building.Get());
 		if (manufacturer)
 		{
 			AddOnRecipeChangedBinding(manufacturer);
@@ -1455,11 +1783,11 @@ void AEfficiencyCheckerBuilding::addOnRecipeChangedBindings(const TSet<AFGBuilda
 	}
 }
 
-void AEfficiencyCheckerBuilding::removeOnRecipeChangedBindings(const TSet<AFGBuildable*>& buildings)
+void AEfficiencyCheckerBuilding::removeOnRecipeChangedBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings)
 {
-	for (auto building : buildings)
+	for (const TObjectPtr<AFGBuildable>& building : buildings)
 	{
-		const auto manufacturer = Cast<AFGBuildableManufacturer>(building);
+		const auto manufacturer = Cast<AFGBuildableManufacturer>(building.Get());
 		if (manufacturer)
 		{
 			RemoveOnRecipeChangedBinding(manufacturer);
@@ -1491,12 +1819,17 @@ void AEfficiencyCheckerBuilding::Server_RemoveBuilding(AFGBuildable* buildable)
 	{
 		pendingBuildables.Remove(buildable);
 		connectedBuildables.Remove(buildable);
+
+		if (conveyorToMonitor.Get() == buildable)
+		{
+			conveyorToMonitor = nullptr;
+		}
 	}
 }
 
 void AEfficiencyCheckerBuilding::setPendingPotentialCallback(class AFGBuildableFactory* buildable, float potential)
 {
-	if (!AEfficiencyCheckerLogic::singleton)
+	if (!AEfficiencyCheckerLogic::singleton.IsValid())
 	{
 		return;
 	}
@@ -1508,12 +1841,21 @@ void AEfficiencyCheckerBuilding::setPendingPotentialCallback(class AFGBuildableF
 		potential
 		);
 
-	// Update all EfficiencyCheckerBuildings that connects to this building
-	FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
-
-	for (auto efficiencyBuilding : AEfficiencyCheckerLogic::singleton->allEfficiencyBuildings)
+	TArray<TWeakObjectPtr<AEfficiencyCheckerBuilding>> efficiencyBuildings;
 	{
-		if (efficiencyBuilding->HasAuthority() && efficiencyBuilding->connectedBuildables.Contains(buildable))
+		FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
+		for (const auto& efficiencyBuilding : AEfficiencyCheckerLogic::singleton->allEfficiencyBuildings)
+		{
+			if (IsValid(efficiencyBuilding) && efficiencyBuilding->HasAuthority() && efficiencyBuilding->connectedBuildables.Contains(buildable))
+			{
+				efficiencyBuildings.Add(efficiencyBuilding.Get());
+			}
+		}
+	}
+
+	for (const auto& efficiencyBuilding : efficiencyBuildings)
+	{
+		if (efficiencyBuilding.IsValid())
 		{
 			efficiencyBuilding->Server_UpdateConnectedProduction(true, false, 0, true, false, 0);
 		}
@@ -1522,7 +1864,7 @@ void AEfficiencyCheckerBuilding::setPendingPotentialCallback(class AFGBuildableF
 
 void AEfficiencyCheckerBuilding::setPendingProductionBoostCallback(class AFGBuildableFactory* buildable, float productionBoost)
 {
-	if (!AEfficiencyCheckerLogic::singleton)
+	if (!AEfficiencyCheckerLogic::singleton.IsValid())
 	{
 		return;
 	}
@@ -1534,12 +1876,21 @@ void AEfficiencyCheckerBuilding::setPendingProductionBoostCallback(class AFGBuil
 		productionBoost
 		);
 
-	// Update all EfficiencyCheckerBuildings that connects to this building
-	FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
-
-	for (auto efficiencyBuilding : AEfficiencyCheckerLogic::singleton->allEfficiencyBuildings)
+	TArray<TWeakObjectPtr<AEfficiencyCheckerBuilding>> efficiencyBuildings;
 	{
-		if (efficiencyBuilding->HasAuthority() && efficiencyBuilding->connectedBuildables.Contains(buildable))
+		FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
+		for (const auto& efficiencyBuilding : AEfficiencyCheckerLogic::singleton->allEfficiencyBuildings)
+		{
+			if (IsValid(efficiencyBuilding) && efficiencyBuilding->HasAuthority() && efficiencyBuilding->connectedBuildables.Contains(buildable))
+			{
+				efficiencyBuildings.Add(efficiencyBuilding.Get());
+			}
+		}
+	}
+
+	for (const auto& efficiencyBuilding : efficiencyBuildings)
+	{
+		if (efficiencyBuilding.IsValid())
 		{
 			efficiencyBuilding->Server_UpdateConnectedProduction(true, false, 0, true, false, 0);
 		}
@@ -1559,8 +1910,10 @@ void AEfficiencyCheckerBuilding::GetLifetimeReplicatedProps(TArray<FLifetimeProp
 
 	DOREPLIFETIME(AEfficiencyCheckerBuilding, requiredOutput);
 	DOREPLIFETIME(AEfficiencyCheckerBuilding, customRequiredOutput);
+	DOREPLIFETIME(AEfficiencyCheckerBuilding, sinkDetected);
 
 	DOREPLIFETIME(AEfficiencyCheckerBuilding, overflow);
+	DOREPLIFETIME(AEfficiencyCheckerBuilding, displayRevision);
 
 	DOREPLIFETIME(AEfficiencyCheckerBuilding, autoUpdateMode);
 
@@ -1599,6 +1952,44 @@ void AEfficiencyCheckerBuilding::Server_AddPendingBuilding(AFGBuildable* buildab
 	}
 }
 
+FText AEfficiencyCheckerBuilding::GetRequiredOutputDisplayText() const
+{
+	return sinkDetected
+		? FText::FromString(TEXT("Sink detected"))
+		: FText::AsNumber(requiredOutput);
+}
+
+void AEfficiencyCheckerBuilding::BroadcastCurrentSnapshot()
+{
+	const TArray<FProductionDetail> emptyDetails;
+	UpdateItem_Implementation(
+		injectedInput,
+		limitedThroughput,
+		sinkDetected ? -1.0f : requiredOutput,
+		injectedItems,
+		emptyDetails,
+		emptyDetails,
+		overflow
+		);
+}
+
+void AEfficiencyCheckerBuilding::MarkDisplaySnapshotDirty()
+{
+	if (!HasAuthority())
+	{
+		return;
+	}
+
+	++displayRevision;
+	FlushNetDormancy();
+	ForceNetUpdate();
+}
+
+void AEfficiencyCheckerBuilding::OnRep_DisplayRevision()
+{
+	BroadcastCurrentSnapshot();
+}
+
 void AEfficiencyCheckerBuilding::UpdateItem_Implementation
 (
 	float in_injectedInput,
@@ -1610,17 +2001,55 @@ void AEfficiencyCheckerBuilding::UpdateItem_Implementation
 	bool in_overflow
 )
 {
+	// Decode the internal marker before synchronously broadcasting the
+	// Blueprint event. IsSinkDetected() is therefore already correct when the
+	// popup handles OnUpdateItem on every peer.
+	sinkDetected = in_requiredOutput < 0.0f;
+	const float eventRequiredOutput = sinkDetected ? 0.0f : in_requiredOutput;
+
+	// NetMulticast parameters may contain null classes when another mod changes
+	// an inventory or destroys a connected building during the scan. Sanitize
+	// the payload before invoking Blueprint listeners.
+	TArray<TSubclassOf<UFGItemDescriptor>> validInjectedItems = in_injectedItems;
+	validInjectedItems.RemoveAll(
+		[](const TSubclassOf<UFGItemDescriptor>& itemClass)
+		{
+			return !IsValid(itemClass.Get());
+		}
+	);
+
+	TArray<FProductionDetail> validProducers = in_producers;
+	validProducers.RemoveAll(
+		[](const FProductionDetail& detail)
+		{
+			return !IsValid(detail.buildingType.Get());
+		}
+	);
+
+	TArray<FProductionDetail> validConsumers = in_consumers;
+	validConsumers.RemoveAll(
+		[](const FProductionDetail& detail)
+		{
+			return !IsValid(detail.buildingType.Get());
+		}
+	);
+
+	if (!OnUpdateItem.IsBound())
+	{
+		return;
+	}
+
 	OnUpdateItem.Broadcast(
 		in_injectedInput,
 		in_limitedThroughput,
-		in_requiredOutput,
-		in_injectedItems,
-		in_producers,
-		in_consumers,
+		eventRequiredOutput,
+		validInjectedItems,
+		validProducers,
+		validConsumers,
 		in_overflow
 		);
 }
 
 #ifndef OPTIMIZE
-#pragma optimize("", on)
+UE_ENABLE_OPTIMIZATION_SHIP
 #endif

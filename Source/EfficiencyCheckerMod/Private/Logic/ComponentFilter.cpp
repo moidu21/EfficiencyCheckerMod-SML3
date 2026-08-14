@@ -5,7 +5,7 @@
 #include "Subsystems/CommonInfoSubsystem.h"
 
 #ifndef OPTIMIZE
-#pragma optimize("", off )
+UE_DISABLE_OPTIMIZATION_SHIP
 #endif
 
 bool FComponentFilter::itemIsAllowed(ACommonInfoSubsystem* commonInfoSubsystem, const TSubclassOf<UFGItemDescriptor>& item) const
@@ -75,5 +75,5 @@ FComponentFilter FComponentFilter::combineFilters(const FComponentFilter& filter
 }
 
 #ifndef OPTIMIZE
-#pragma optimize("", on)
+UE_ENABLE_OPTIMIZATION_SHIP
 #endif

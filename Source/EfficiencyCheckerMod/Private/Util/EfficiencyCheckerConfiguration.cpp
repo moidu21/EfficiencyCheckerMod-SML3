@@ -130,7 +130,7 @@ void AEfficiencyCheckerConfiguration::SetEfficiencyCheckerConfiguration(const FE
 	EC_LOG_Display(TEXT("==="));
 }
 
-void AEfficiencyCheckerConfiguration::GetEfficiencyCheckerConfiguration(bool& out_autoUpdate, int& out_logLevel, float& out_autoUpdateTimeout, float& out_autoUpdateDistance)
+void AEfficiencyCheckerConfiguration::GetEfficiencyCheckerConfiguration(bool& out_autoUpdate, int32& out_logLevel, float& out_autoUpdateTimeout, float& out_autoUpdateDistance)
 {
 	EC_LOG_Display_Condition(TEXT("AEfficiencyCheckerConfiguration: GetEfficiencyCheckerSettings"));
 
@@ -145,7 +145,7 @@ bool AEfficiencyCheckerConfiguration::IsAutoUpdateEnabled()
 	return configuration.autoUpdate;
 }
 
-int AEfficiencyCheckerConfiguration::GetLogLevelECM()
+int32 AEfficiencyCheckerConfiguration::GetLogLevelECM()
 {
 	return configuration.logLevel;
 }

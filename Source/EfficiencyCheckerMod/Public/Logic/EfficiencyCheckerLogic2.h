@@ -131,6 +131,27 @@ public:
 		bool collectForInput
 	);
 
+	static void handleItemTeleport
+	(
+		class ACommonInfoSubsystem* commonInfoSubsystem,
+		class AFGBuildableFactory* itemTeleportNode,
+		class CollectSettings& collectSettings,
+		std::map<class UFGFactoryConnectionComponent*, FComponentFilter>& inputComponents,
+		std::map<class UFGFactoryConnectionComponent*, FComponentFilter>& outputComponents,
+		bool collectForInput
+	);
+
+	static void handleFluidTeleport
+	(
+		class ACommonInfoSubsystem* commonInfoSubsystem,
+		class AFGBuildableFactory* fluidTeleportNode,
+		class CollectSettings& collectSettings,
+		TSet<class UFGPipeConnectionComponent*>& anyDirectionComponents,
+		TSet<class UFGPipeConnectionComponent*>& inputComponents,
+		TSet<class UFGPipeConnectionComponent*>& outputComponents,
+		bool collectForInput
+	);
+
 	static void handleModularLoadBalancerComponents
 	(
 		AFGBuildableFactory* modularLoadBalancerGroupLeader,

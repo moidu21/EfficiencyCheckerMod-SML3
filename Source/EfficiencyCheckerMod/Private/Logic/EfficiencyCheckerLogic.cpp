@@ -20,26 +20,24 @@
 #include "Buildables/FGBuildableStorage.h"
 #include "Buildables/FGBuildableTrainPlatformCargo.h"
 #include "EfficiencyCheckerRCO.h"
-#include "Equipment/FGEquipment.h"
+#include "FGBlueprintFunctionLibrary.h"
+#include "FGBuildableSubsystem.h"
 #include "FGConnectionComponent.h"
 #include "FGFactoryConnectionComponent.h"
-#include "FGItemCategory.h"
 #include "FGPipeConnectionComponent.h"
 #include "FGRailroadSubsystem.h"
 #include "FGRailroadTimeTable.h"
 #include "FGTrain.h"
 #include "FGTrainStationIdentifier.h"
-#include "Patching/NativeHookManager.h"
 #include "Reflection/ReflectionHelper.h"
 #include "Resources/FGEquipmentDescriptor.h"
 
 #include <map>
 #include <set>
 
-#include "AkComponent.h"
 #include "EfficiencyCheckerBuilding.h"
 #include "FGTrainPlatformConnection.h"
-#include "../../../../../MarcioCommonLibs/Source/MarcioCommonLibs/Public/Util/MarcioCommonLibsUtils.h"
+#include "Util/MarcioCommonLibsUtils.h"
 #include "Buildables/FGBuildableFactorySimpleProducer.h"
 #include "Buildables/FGBuildableManufacturer.h"
 #include "Buildables/FGBuildablePipeline.h"
@@ -49,7 +47,7 @@
 #include "Util/EfficiencyCheckerConfiguration.h"
 
 #ifndef OPTIMIZE
-#pragma optimize("", off )
+UE_DISABLE_OPTIMIZATION_SHIP
 #endif
 
 // TSet<TSubclassOf<UFGItemDescriptor>> AEfficiencyCheckerLogic::nuclearWasteItemDescriptors;
@@ -60,13 +58,162 @@
 //
 // FCriticalSection AEfficiencyCheckerLogic::eclCritical;
 
-AEfficiencyCheckerLogic* AEfficiencyCheckerLogic::singleton = nullptr;
+TWeakObjectPtr<AEfficiencyCheckerLogic> AEfficiencyCheckerLogic::singleton;
+
+namespace
+{
+	bool collectItemTeleportComponents
+	(
+		ACommonInfoSubsystem* commonInfoSubsystem,
+		AFGBuildableFactory* itemTeleportNode,
+		bool collectForInput,
+		TSet<UFGFactoryConnectionComponent*>& components,
+		TSet<AFGBuildableFactory*>& remoteNodes,
+		bool& overflow,
+		time_t timeout
+	)
+	{
+		int64 currentFrequency = 0;
+		if (!commonInfoSubsystem->TryGetItemTeleportFrequency(itemTeleportNode, currentFrequency))
+		{
+			return false;
+		}
+
+		components.Empty();
+
+		TArray<UFGFactoryConnectionComponent*> localComponents;
+		itemTeleportNode->GetComponents(localComponents);
+		for (UFGFactoryConnectionComponent* component : localComponents)
+		{
+			const EFactoryConnectionDirection wantedDirection = collectForInput
+				? EFactoryConnectionDirection::FCD_OUTPUT
+				: EFactoryConnectionDirection::FCD_INPUT;
+			if (component->IsConnected() && component->GetDirection() == wantedDirection)
+			{
+				components.Add(component);
+			}
+		}
+
+		FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
+		const auto& candidates = collectForInput
+			? commonInfoSubsystem->allItemTeleportEmitters
+			: commonInfoSubsystem->allItemTeleportReceivers;
+
+		for (AFGBuildableFactory* candidate : candidates)
+		{
+			if (timeout < time(NULL))
+			{
+				overflow = true;
+				return false;
+			}
+
+			int64 candidateFrequency = 0;
+			if (!IsValid(candidate) ||
+				!commonInfoSubsystem->TryGetItemTeleportFrequency(candidate, candidateFrequency) ||
+				candidateFrequency != currentFrequency)
+			{
+				continue;
+			}
+
+			remoteNodes.Add(candidate);
+
+			TArray<UFGFactoryConnectionComponent*> remoteComponents;
+			candidate->GetComponents(remoteComponents);
+			for (UFGFactoryConnectionComponent* component : remoteComponents)
+			{
+				const EFactoryConnectionDirection wantedDirection = collectForInput
+					? EFactoryConnectionDirection::FCD_INPUT
+					: EFactoryConnectionDirection::FCD_OUTPUT;
+				if (component->IsConnected() && component->GetDirection() == wantedDirection)
+				{
+					components.Add(component);
+				}
+			}
+		}
+
+		return true;
+	}
+
+	bool collectFluidTeleportComponents
+	(
+		ACommonInfoSubsystem* commonInfoSubsystem,
+		AFGBuildableFactory* fluidTeleportNode,
+		bool collectForInput,
+		TArray<UFGPipeConnectionComponent*>& components,
+		TSet<AFGBuildableFactory*>& remoteNodes,
+		bool& overflow,
+		time_t timeout
+	)
+	{
+		int64 currentFrequency = 0;
+		if (!commonInfoSubsystem->TryGetFluidTeleportFrequency(fluidTeleportNode, currentFrequency))
+		{
+			return false;
+		}
+
+		components.Empty();
+		const EPipeConnectionType localType = collectForInput
+			? EPipeConnectionType::PCT_PRODUCER
+			: EPipeConnectionType::PCT_CONSUMER;
+		const EPipeConnectionType remoteType = collectForInput
+			? EPipeConnectionType::PCT_CONSUMER
+			: EPipeConnectionType::PCT_PRODUCER;
+
+		TArray<UFGPipeConnectionComponent*> localComponents;
+		fluidTeleportNode->GetComponents(localComponents);
+		for (UFGPipeConnectionComponent* component : localComponents)
+		{
+			if (IsValid(component) && component->IsConnected() &&
+				component->GetPipeConnectionType() == localType)
+			{
+				components.Add(component);
+			}
+		}
+
+		FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
+		const auto& candidates = collectForInput
+			? commonInfoSubsystem->allFluidTeleportEmitters
+			: commonInfoSubsystem->allFluidTeleportReceivers;
+
+		for (AFGBuildableFactory* candidate : candidates)
+		{
+			if (timeout < time(NULL))
+			{
+				overflow = true;
+				return false;
+			}
+
+			int64 candidateFrequency = 0;
+			if (!IsValid(candidate) ||
+				!commonInfoSubsystem->TryGetFluidTeleportFrequency(candidate, candidateFrequency) ||
+				candidateFrequency != currentFrequency)
+			{
+				continue;
+			}
+
+			remoteNodes.Add(candidate);
+			TArray<UFGPipeConnectionComponent*> remoteComponents;
+			candidate->GetComponents(remoteComponents);
+			for (UFGPipeConnectionComponent* component : remoteComponents)
+			{
+				if (IsValid(component) && component->IsConnected() &&
+					component->GetPipeConnectionType() == remoteType)
+				{
+					components.Add(component);
+				}
+			}
+		}
+
+		return true;
+	}
+}
 
 // TSet<class AEfficiencyCheckerBuilding*> AEfficiencyCheckerLogic::allEfficiencyBuildings;
 
 void AEfficiencyCheckerLogic::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
 	Terminate();
+	Super::EndPlay(EndPlayReason);
 }
 
 void AEfficiencyCheckerLogic::Initialize()
@@ -82,9 +229,7 @@ void AEfficiencyCheckerLogic::Initialize()
 
 	if (buildableSubsystem)
 	{
-		buildableSubsystem->mBuildableAddedDelegate.AddDynamic(this, &AEfficiencyCheckerLogic::handleBuildableConstructed);
-
-		FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
+		buildableSubsystem->mBuildableAddedDelegate.AddUniqueDynamic(this, &AEfficiencyCheckerLogic::handleBuildableConstructed);
 
 		TArray<AActor*> allBuildables;
 		UGameplayStatics::GetAllActorsOfClass(buildableSubsystem->GetWorld(), AFGBuildable::StaticClass(), allBuildables);
@@ -106,13 +251,21 @@ void AEfficiencyCheckerLogic::handleBuildableConstructed(AFGBuildable* buildable
 
 void AEfficiencyCheckerLogic::Terminate()
 {
+	if (AFGBuildableSubsystem* BuildableSubsystem = AFGBuildableSubsystem::Get(this))
+	{
+		BuildableSubsystem->mBuildableAddedDelegate.RemoveDynamic(this, &AEfficiencyCheckerLogic::handleBuildableConstructed);
+	}
+
 	FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
 
 	allEfficiencyBuildings.Empty();
 	// allBelts.Empty();
 	// allPipes.Empty();
 
-	singleton = nullptr;
+	if (singleton.Get() == this)
+	{
+		singleton.Reset();
+	}
 }
 
 bool AEfficiencyCheckerLogic::containsActor(const std::map<AActor*, TSet<TSubclassOf<UFGItemDescriptor>>>& seenActors, AActor* actor)
@@ -459,7 +612,7 @@ void AEfficiencyCheckerLogic::collectInput
 
 				connector = conveyor->GetConnection0()->GetConnection();
 
-				out_limitedThroughput = FMath::Min(out_limitedThroughput, conveyor->GetSpeed() / 2);
+				out_limitedThroughput = FMath::Min(out_limitedThroughput, getConveyorThroughput(conveyor));
 
 				EC_LOG_Display_Condition(*indent, *conveyor->GetName(), TEXT(" limited at "), out_limitedThroughput, TEXT(" items/minute"));
 
@@ -471,6 +624,7 @@ void AEfficiencyCheckerLogic::collectInput
 			AFGBuildableConveyorAttachment* conveyorAttachment = nullptr;
 			AFGBuildableDockingStation* dockingStation = nullptr;
 			AFGBuildableFactory* storageTeleporter = nullptr;
+			AFGBuildableFactory* itemTeleportReceiver = nullptr;
 			AFGBuildableFactory* modularLoadBalancer = nullptr;
 			AFGBuildableStorage* undergroundBelt = nullptr;
 
@@ -479,6 +633,11 @@ void AEfficiencyCheckerLogic::collectInput
 			if (!buildable && commonInfoSubsystem->IsUndergroundSplitter(owner))
 			{
 				buildable = undergroundBelt = Cast<AFGBuildableStorage>(owner);
+			}
+
+			if (!buildable && commonInfoSubsystem->IsItemTeleportReceiver(owner))
+			{
+				buildable = itemTeleportReceiver = Cast<AFGBuildableFactory>(owner);
 			}
 
 			if (!buildable)
@@ -549,11 +708,36 @@ void AEfficiencyCheckerLogic::collectInput
 				buildable->GetComponents(tempComponents);
 				auto components = TSet<UFGFactoryConnectionComponent*>(tempComponents);
 
+				if (itemTeleportReceiver)
+				{
+					TSet<AFGBuildableFactory*> emitters;
+					collectItemTeleportComponents(
+						commonInfoSubsystem,
+						itemTeleportReceiver,
+						true,
+						components,
+						emitters,
+						overflow,
+						timeout
+						);
+
+					for (AFGBuildableFactory* emitter : emitters)
+					{
+						seenActors[emitter];
+						connected.Add(emitter);
+					}
+				}
+
 				if (cargoPlatform)
 				{
 					auto trackId = cargoPlatform->GetTrackGraphID();
 
 					auto railroadSubsystem = AFGRailroadSubsystem::Get(owner->GetWorld());
+					if (!IsValid(railroadSubsystem))
+					{
+						overflow = true;
+						return;
+					}
 
 					// Determine offsets from all the connected stations
 					std::set<int> stationOffsets;
@@ -1260,6 +1444,25 @@ void AEfficiencyCheckerLogic::collectInput
 				auto buildable = Cast<AFGBuildable>(owner);
 
 				auto components = fluidIntegrant->GetPipeConnections();
+				if (commonInfoSubsystem->IsFluidTeleportReceiver(owner))
+				{
+					TSet<AFGBuildableFactory*> emitters;
+					collectFluidTeleportComponents(
+						commonInfoSubsystem,
+						Cast<AFGBuildableFactory>(owner),
+						true,
+						components,
+						emitters,
+						overflow,
+						timeout
+						);
+
+					for (AFGBuildableFactory* emitter : emitters)
+					{
+						seenActors[emitter];
+						connected.Add(emitter);
+					}
+				}
 
 				if (pipeline)
 				{
@@ -1484,6 +1687,11 @@ void AEfficiencyCheckerLogic::collectInput
 				auto trackId = cargoPlatform->GetTrackGraphID();
 
 				auto railroadSubsystem = AFGRailroadSubsystem::Get(owner->GetWorld());
+				if (!IsValid(railroadSubsystem))
+				{
+					overflow = true;
+					return;
+				}
 
 				// Determine offsets from all the connected stations
 				std::set<int> stationOffsets;
@@ -1905,8 +2113,8 @@ void AEfficiencyCheckerLogic::collectInput
 
 		if (auto itemProducer = Cast<AFGBuildableFactorySimpleProducer>(owner))
 		{
-			auto itemType = itemProducer->mItemType;
-			auto timeToProduceItem = itemProducer->mTimeToProduceItem;
+			TSubclassOf<UFGItemDescriptor> itemType = EfficiencyCheckerHelpers::GetClassPropertyValue<UFGItemDescriptor>(itemProducer, TEXT("mItemType"));
+			const float timeToProduceItem = FReflectionHelper::GetPropertyValue<FFloatProperty>(itemProducer, TEXT("mTimeToProduceItem"));
 
 			if (timeToProduceItem && itemType)
 			{
@@ -2111,7 +2319,7 @@ void AEfficiencyCheckerLogic::collectOutput
 
 				connector = conveyor->GetConnection1()->GetConnection();
 
-				out_limitedThroughput = FMath::Min(out_limitedThroughput, conveyor->GetSpeed() / 2);
+				out_limitedThroughput = FMath::Min(out_limitedThroughput, getConveyorThroughput(conveyor));
 
 				EC_LOG_Display_Condition(*indent, *conveyor->GetName(), TEXT(" limited at "), out_limitedThroughput, TEXT(" items/minute"));
 
@@ -2123,6 +2331,7 @@ void AEfficiencyCheckerLogic::collectOutput
 			AFGBuildableConveyorAttachment* conveyorAttachment = nullptr;
 			AFGBuildableDockingStation* dockingStation = nullptr;
 			AFGBuildableFactory* storageTeleporter = nullptr;
+			AFGBuildableFactory* itemTeleportEmitter = nullptr;
 			AFGBuildableFactory* modularLoadBalancer = nullptr;
 			AFGBuildableStorage* undergroundBelt = nullptr;
 
@@ -2131,6 +2340,11 @@ void AEfficiencyCheckerLogic::collectOutput
 			if (!buildable && commonInfoSubsystem->IsUndergroundSplitter(owner))
 			{
 				buildable = undergroundBelt = Cast<AFGBuildableStorage>(owner);
+			}
+
+			if (!buildable && commonInfoSubsystem->IsItemTeleportEmitter(owner))
+			{
+				buildable = itemTeleportEmitter = Cast<AFGBuildableFactory>(owner);
 			}
 
 			if (!buildable)
@@ -2167,11 +2381,36 @@ void AEfficiencyCheckerLogic::collectOutput
 				buildable->GetComponents(tempComponents);
 				auto components = TSet<UFGFactoryConnectionComponent*>(tempComponents);
 
+				if (itemTeleportEmitter)
+				{
+					TSet<AFGBuildableFactory*> receivers;
+					collectItemTeleportComponents(
+						commonInfoSubsystem,
+						itemTeleportEmitter,
+						false,
+						components,
+						receivers,
+						overflow,
+						timeout
+						);
+
+					for (AFGBuildableFactory* receiver : receivers)
+					{
+						addAllItemsToActor(seenActors, receiver, injectedItems);
+						connected.Add(receiver);
+					}
+				}
+
 				if (cargoPlatform)
 				{
 					auto trackId = cargoPlatform->GetTrackGraphID();
 
 					auto railroadSubsystem = AFGRailroadSubsystem::Get(owner->GetWorld());
+					if (!IsValid(railroadSubsystem))
+					{
+						overflow = true;
+						return;
+					}
 
 					// Determine offsets from all the connected stations
 					std::set<int> stationOffsets;
@@ -2761,6 +3000,25 @@ void AEfficiencyCheckerLogic::collectOutput
 				addAllItemsToActor(seenActors, Cast<AFGBuildable>(fluidIntegrant), injectedItems);
 
 				auto components = fluidIntegrant->GetPipeConnections();
+				if (commonInfoSubsystem->IsFluidTeleportEmitter(owner))
+				{
+					TSet<AFGBuildableFactory*> receivers;
+					collectFluidTeleportComponents(
+						commonInfoSubsystem,
+						Cast<AFGBuildableFactory>(owner),
+						false,
+						components,
+						receivers,
+						overflow,
+						timeout
+						);
+
+					for (AFGBuildableFactory* receiver : receivers)
+					{
+						addAllItemsToActor(seenActors, receiver, injectedItems);
+						connected.Add(receiver);
+					}
+				}
 
 				if (pipeline)
 				{
@@ -2987,6 +3245,11 @@ void AEfficiencyCheckerLogic::collectOutput
 				auto trackId = cargoPlatform->GetTrackGraphID();
 
 				auto railroadSubsystem = AFGRailroadSubsystem::Get(owner->GetWorld());
+				if (!IsValid(railroadSubsystem))
+				{
+					overflow = true;
+					return;
+				}
 
 				// Determine offsets from all the connected stations
 				std::set<int> stationOffsets;
@@ -3579,6 +3842,11 @@ bool AEfficiencyCheckerLogic::IsValidBuildable(AFGBuildable* newBuildable)
 
 void AEfficiencyCheckerLogic::addEfficiencyBuilding(class AEfficiencyCheckerBuilding* checker)
 {
+	if (!IsValid(checker))
+	{
+		return;
+	}
+
 	FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
 	allEfficiencyBuildings.Add(checker);
 
@@ -3638,6 +3906,19 @@ void AEfficiencyCheckerLogic::addEfficiencyBuilding(class AEfficiencyCheckerBuil
 // 	actor->OnDestroyed.RemoveDynamic(this, &AEfficiencyCheckerLogic:: destroyPipe);
 // 	actor->OnEndPlay.RemoveDynamic(this, &AEfficiencyCheckerLogic:: removePipe);
 // }
+
+float AEfficiencyCheckerLogic::getConveyorThroughput(const AFGBuildableConveyorBase* conveyor)
+{
+	if (!IsValid(conveyor))
+	{
+		return 0;
+	}
+
+	// Preserve the conversion already used by Efficiency Checker, but read the
+	// live base-class instance so modded belt and lift subclasses are supported
+	// without any class-name or tier whitelist.
+	return UFGBlueprintFunctionLibrary::RoundFloatWithPrecision(FMath::Max(0.0f, conveyor->GetSpeed() / 2.0f), 4);
+}
 
 float AEfficiencyCheckerLogic::getPipeSpeed(AFGBuildablePipeline* pipe)
 {
@@ -3971,5 +4252,5 @@ void AEfficiencyCheckerLogic::collectSmartSplitterComponents
 }
 
 #ifndef OPTIMIZE
-#pragma optimize("", on)
+UE_ENABLE_OPTIMIZATION_SHIP
 #endif

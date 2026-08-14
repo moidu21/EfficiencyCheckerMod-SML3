@@ -72,11 +72,14 @@ public:
 	static bool inheritsFrom(AActor* owner, const FString& className);
 	static void dumpUnknownClass(const FString& indent, AActor* owner);
 
+	/** Returns the real maximum throughput of this conveyor instance in items/minute. */
+	static float getConveyorThroughput(const class AFGBuildableConveyorBase* conveyor);
 	static float getPipeSpeed(class AFGBuildablePipeline* pipe);
 
-	static AEfficiencyCheckerLogic* singleton;
+	static TWeakObjectPtr<AEfficiencyCheckerLogic> singleton;
 
-	TSet<class AEfficiencyCheckerBuilding*> allEfficiencyBuildings;
+	UPROPERTY(Transient)
+	TSet<TObjectPtr<class AEfficiencyCheckerBuilding>> allEfficiencyBuildings;
 	// TSet<class AFGBuildableConveyorBelt*> allBelts;
 	// TSet<class AFGBuildablePipeline*> allPipes;
 

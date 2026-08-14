@@ -2,7 +2,7 @@
 #include "Util/ECMOptimize.h"
 
 #ifndef OPTIMIZE
-#pragma optimize("", off )
+UE_DISABLE_OPTIMIZATION_SHIP
 #endif
 
 CollectSettings::CollectSettings()
@@ -43,5 +43,5 @@ CollectSettings::CollectSettings(CollectSettings& baseCollectSettings)
 }
 
 #ifndef OPTIMIZE
-#pragma optimize("", on )
+UE_ENABLE_OPTIMIZATION_SHIP
 #endif

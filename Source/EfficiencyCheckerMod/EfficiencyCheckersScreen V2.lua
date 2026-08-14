@@ -154,11 +154,12 @@ function updateChecker()
 		gpu:setText(0, getRelativeLine(), i .. " - " .. checker.nick:sub(prefix:len() + 1))
 
 		checker:updateBuilding()
+		local sinkDetected = checker:isSinkDetected()
 		if checker:isCustomInjectedInput() then
 		   setBlueBG()
-		elseif roungDigits(checker:injectedInput()) == roungDigits(checker:requiredOutput()) then
+		elseif not sinkDetected and roungDigits(checker:injectedInput()) == roungDigits(checker:requiredOutput()) then
 			setGreenBG()
-		elseif roungDigits(checker:injectedInput()) < roungDigits(checker:requiredOutput()) then
+		elseif not sinkDetected and roungDigits(checker:injectedInput()) < roungDigits(checker:requiredOutput()) then
 			setRedBG()
 		elseif roungDigits(checker:injectedInput()) > roungDigits(checker:limitedThroughput()) then
 			setYellowBG()
@@ -166,26 +167,34 @@ function updateChecker()
 		gpu:setText(colInput, getRelativeLine(), string.format("%9g", math.floor(checker:injectedInput() * 100) / 100))
 		setLine(line)
 
-		if roungDigits(checker:limitedThroughput()) == roungDigits(checker:requiredOutput()) then
+		if not sinkDetected and roungDigits(checker:limitedThroughput()) == roungDigits(checker:requiredOutput()) then
 			setGreenBG()
-		elseif roungDigits(checker:limitedThroughput()) < roungDigits(checker:requiredOutput()) then
+		elseif not sinkDetected and roungDigits(checker:limitedThroughput()) < roungDigits(checker:requiredOutput()) then
 			setRedBG()
 		end
 		gpu:setText(colLimit, getRelativeLine(), string.format("%9g", math.floor(checker:limitedThroughput() * 100) / 100))
 		setLine(line)
 
-		if checker:isCustomRequiredOutput() then
+		if sinkDetected then
+			setYellowBG()
+		elseif checker:isCustomRequiredOutput() then
 		   setBlueBG()
 		elseif roungDigits(checker:injectedInput()) == roungDigits(checker:requiredOutput()) and roungDigits(checker:limitedThroughput()) == roungDigits(checker:requiredOutput()) then
 			setGreenBG()
 		end
-		gpu:setText(colOutput, getRelativeLine(), string.format("%9g", math.floor(checker:requiredOutput() * 100) / 100))
+		if sinkDetected then
+			gpu:setText(colOutput, getRelativeLine(), "Sink detected")
+		else
+			gpu:setText(colOutput, getRelativeLine(), string.format("%9g", math.floor(checker:requiredOutput() * 100) / 100))
+		end
 		setLine(line)
 
-		if checker:injectedInput() - checker:requiredOutput() < 0 then
-			setRedBG()
+		if not sinkDetected then
+			if checker:injectedInput() - checker:requiredOutput() < 0 then
+				setRedBG()
+			end
+			gpu:setText(colSpare, getRelativeLine(), string.format("%9g", math.floor((checker:injectedInput() - checker:requiredOutput()) * 100) / 100))
 		end
-		gpu:setText(colSpare, getRelativeLine(), string.format("%9g", math.floor((checker:injectedInput() - checker:requiredOutput()) * 100) / 100))
 		setLine(line)
 
 		nextLine()

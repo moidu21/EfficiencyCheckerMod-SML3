@@ -9,7 +9,7 @@ public class EfficiencyCheckerMod : ModuleRules
 	public EfficiencyCheckerMod(ReadOnlyTargetRules Target) : base(Target)
 	{
 		CppStandard = CppStandardVersion.Cpp20;
-		DefaultBuildSettings = BuildSettingsVersion.V5;
+		DefaultBuildSettings = BuildSettingsVersion.Latest;
 
 		PCHUsage = ModuleRules.PCHUsageMode.UseExplicitOrSharedPCHs;
 		bLegacyPublicIncludePaths = false;
@@ -68,6 +68,8 @@ public class EfficiencyCheckerMod : ModuleRules
 			new string[]
 			{
 				"RenderCore",
+				"NetCore",
+				"ReplicationGraph",
 				// ... add private dependencies that you statically link with here ...	
 			}
 		);

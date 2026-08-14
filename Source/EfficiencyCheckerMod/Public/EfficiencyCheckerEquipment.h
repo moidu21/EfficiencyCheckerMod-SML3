@@ -39,6 +39,13 @@ public:
 		UPARAM(DisplayName = "Form") EResourceForm& out_form
 	);
 
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category="EfficiencyChecker")
+	bool IsSinkDetected() const { return sinkDetected; }
+
+	/** Text intended for the HandCheckerTool's Required Output field. */
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category="EfficiencyChecker")
+	FText GetRequiredOutputDisplayText() const;
+
 	UPROPERTY(BlueprintAssignable, Category = "EfficiencyChecker")
 	FShowStatsWidgetEvent OnShowStatsWidget;
 
@@ -56,6 +63,13 @@ public:
 
 	UPROPERTY(BlueprintReadWrite, meta = (Bitmask, BitmaskEnum = EMachineStatusIncludeType))
 	int32 machineStatusIncludeType = TO_EMachineStatusIncludeType(EMachineStatusIncludeType::MSIT_All);
+
+	/** Updated by the multicast immediately before OnShowStatsWidget is broadcast. */
+	UPROPERTY(BlueprintReadOnly, Transient)
+	bool sinkDetected = false;
+
+	UPROPERTY(BlueprintReadOnly, Transient)
+	float lastRequiredOutput = 0;
 
 	FString _TAG_NAME = TEXT("EfficiencyCheckerEquipment: ");
 

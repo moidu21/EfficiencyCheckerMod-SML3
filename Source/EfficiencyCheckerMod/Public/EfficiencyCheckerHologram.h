@@ -77,7 +77,7 @@ protected:
 	TObjectPtr<AEfficiencyCheckerBuilding> efficiencyChecker = nullptr;
 
 	UPROPERTY()
-	TObjectPtr<class AFGBuildableConveyorBelt> conveyor = nullptr;
+	TObjectPtr<class AFGBuildableConveyorBase> conveyor = nullptr;
 
 	UPROPERTY()
 	TObjectPtr<class AFGBuildablePipeline> pipeline = nullptr;

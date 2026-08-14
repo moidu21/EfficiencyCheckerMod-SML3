@@ -34,12 +34,19 @@ public:
     /* Retrieves active configuration value and returns object of this struct containing it */
     static FEfficiencyChecker_ConfigStruct GetActiveConfig(UObject* WorldContext) {
         FEfficiencyChecker_ConfigStruct ConfigStruct{};
+
+        if (!GEngine || !IsValid(WorldContext)) {
+            return ConfigStruct;
+        }
+
         FConfigId ConfigId{"EfficiencyCheckerMod", ""};
         if (const UWorld* World = GEngine->GetWorldFromContextObject(WorldContext, EGetWorldErrorMode::ReturnNull)) {
-            UConfigManager* ConfigManager = World->GetGameInstance()->GetSubsystem<UConfigManager>();
-            ConfigManager->FillConfigurationStruct(ConfigId, FDynamicStructInfo{FEfficiencyChecker_ConfigStruct::StaticStruct(), &ConfigStruct});
+            if (UGameInstance* GameInstance = World->GetGameInstance()) {
+                if (UConfigManager* ConfigManager = GameInstance->GetSubsystem<UConfigManager>()) {
+                    ConfigManager->FillConfigurationStruct(ConfigId, FDynamicStructInfo{FEfficiencyChecker_ConfigStruct::StaticStruct(), &ConfigStruct});
+                }
+            }
         }
         return ConfigStruct;
     }
 };
-

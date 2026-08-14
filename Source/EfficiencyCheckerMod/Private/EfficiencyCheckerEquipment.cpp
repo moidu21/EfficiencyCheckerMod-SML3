@@ -1,7 +1,6 @@
 ﻿#include "EfficiencyCheckerEquipment.h"
 
 #include "Buildables/FGBuildableConveyorBase.h"
-#include "EfficiencyCheckerModModule.h"
 #include "EfficiencyCheckerRCO.h"
 #include "FGFactoryConnectionComponent.h"
 #include "FGPipeConnectionComponent.h"
@@ -14,15 +13,15 @@
 
 #include "Buildables/FGBuildableConveyorLift.h"
 #include "Buildables/FGBuildablePipeline.h"
+#include "Buildables/FGBuildableResourceSink.h"
 #include "Logic/CollectSettings.h"
 #include "Logic/EfficiencyCheckerLogic2.h"
-#include "Resources/FGNoneDescriptor.h"
 #include "Subsystems/CommonInfoSubsystem.h"
 #include "Util/EfficiencyCheckerConfiguration.h"
 #include "Util/MarcioCommonLibsUtils.h"
 
 #ifndef OPTIMIZE
-#pragma optimize("", off )
+UE_DISABLE_OPTIMIZATION_SHIP
 #endif
 
 FString AEfficiencyCheckerEquipment::getAuthorityAndPlayer(const AActor* actor)
@@ -77,6 +76,8 @@ void AEfficiencyCheckerEquipment::PrimaryFirePressed_Server(AFGBuildable* target
 		return;
 	}
 
+	sinkDetected = false;
+
 	CollectSettings collectSettings;
 	collectSettings.SetMachineStatusIncludeType(machineStatusIncludeType);
 
@@ -101,6 +102,11 @@ void AEfficiencyCheckerEquipment::PrimaryFirePressed_Server(AFGBuildable* target
 	//bool overflow = false;
 
 	auto commonInfoSubsystem = ACommonInfoSubsystem::Get(GetWorld());
+	if (!IsValid(commonInfoSubsystem))
+	{
+		EC_LOG_Warning(TEXT("CommonInfoSubsystem is not available"));
+		return;
+	}
 
 	if (targetBuildable)
 	{
@@ -110,7 +116,7 @@ void AEfficiencyCheckerEquipment::PrimaryFirePressed_Server(AFGBuildable* target
 			inputConnector = conveyor->GetConnection0();
 			outputConnector = conveyor->GetConnection1();
 
-			initialThroughtputLimit = conveyor->GetSpeed() / 2;
+			initialThroughtputLimit = AEfficiencyCheckerLogic::getConveyorThroughput(conveyor);
 
 			collectSettings.SetResourceForm(EResourceForm::RF_SOLID);
 
@@ -128,7 +134,7 @@ void AEfficiencyCheckerEquipment::PrimaryFirePressed_Server(AFGBuildable* target
 					commonInfoSubsystem->anyUndefinedItemDescriptors.Contains(item)
 					)
 				{
-					continue;;
+					continue;
 				}
 
 				collectSettings.GetCurrentFilter().allowedFiltered = true;
@@ -314,12 +320,25 @@ void AEfficiencyCheckerEquipment::PrimaryFirePressed_Server(AFGBuildable* target
 		injectedItemsSet.Add(entry.first);
 	}
 
+	// collectOutput records every actor it reaches, including terminal actors
+	// such as the AWESOME Sink. This also works through TeleportItem receivers.
+	for (const auto& seenActor : collectSettings.GetSeenActors())
+	{
+		if (IsValid(seenActor.first) && Cast<AFGBuildableResourceSink>(seenActor.first))
+		{
+			sinkDetected = true;
+			break;
+		}
+	}
+
 	if (inputConnector || outputConnector)
 	{
 		ShowStatsWidget(
 			collectSettings.GetInjectedInputTotal(),
 			FMath::Min(limitedThroughputIn, limitedThroughputOut),
-			collectSettings.GetRequiredOutputTotal(),
+			// The RPC keeps its original signature for Blueprint compatibility.
+			// A negative value is used only on this internal call as a Sink marker.
+			sinkDetected ? -1.0f : collectSettings.GetRequiredOutputTotal(),
 			injectedItemsSet.Array(),
 			collectSettings.GetOverflow()
 			);
@@ -371,15 +390,28 @@ void AEfficiencyCheckerEquipment::ShowStatsWidget_Implementation
 	bool in_overflow
 )
 {
+	// Set these values before broadcasting the legacy five-parameter event.
+	// Existing Blueprint bindings remain valid and can synchronously query the
+	// two BlueprintPure accessors from their current event graph.
+	sinkDetected = in_requiredOutput < 0;
+	lastRequiredOutput = sinkDetected ? 0 : in_requiredOutput;
+
 	EC_LOG_Display_Condition(
 		*getTagName(),
 		TEXT("Broadcasting ShowStats = "),
 		*GetPathName()
 		);
 
-	OnShowStatsWidget.Broadcast(in_injectedInput, in_limitedThroughput, in_requiredOutput, in_injectedItems, in_overflow);
+	OnShowStatsWidget.Broadcast(in_injectedInput, in_limitedThroughput, lastRequiredOutput, in_injectedItems, in_overflow);
+}
+
+FText AEfficiencyCheckerEquipment::GetRequiredOutputDisplayText() const
+{
+	return sinkDetected
+		? FText::FromString(TEXT("Sink detected"))
+		: FText::AsNumber(lastRequiredOutput);
 }
 
 #ifndef OPTIMIZE
-#pragma optimize("", on)
+UE_ENABLE_OPTIMIZATION_SHIP
 #endif

@@ -19,7 +19,7 @@ public:
 	static UEfficiencyCheckerRCO*
 	getRCO(AActor* actor)
 	{
-		return getRCO(actor->GetWorld());
+		return IsValid(actor) ? getRCO(actor->GetWorld()) : nullptr;
 	}
 
 	virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
@@ -61,6 +61,10 @@ public:
 		class AEfficiencyCheckerBuilding* efficiencyChecker,
 		UPARAM(meta = (Bitmask,BitmaskEnum = EMachineStatusIncludeType)) int32 machineStatusIncludeType
 	);
+
+	/** Requests a priority refresh of the shared item/fluid frequency behind a teleport endpoint. */
+	UFUNCTION(Server, WithValidation, Reliable, Category="EfficiencyCheckerRCO")
+	void RecalculateTeleportFrequencyRPC(AActor* TeleportEndpoint);
 
 	UFUNCTION(BlueprintCallable, Server, WithValidation, Reliable, Category="EfficiencyCheckerRCO", DisplayName="SetAutoUpdateMode")
 	virtual void PrimaryFirePressedPC(class AEfficiencyCheckerEquipment* efficiencyCheckerEquip, AFGBuildable* targetBuildable);

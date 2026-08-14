@@ -13,7 +13,7 @@
 #include "Util/ECMLogging.h"
 
 #ifndef OPTIMIZE
-#pragma optimize("", off )
+UE_DISABLE_OPTIMIZATION_SHIP
 #endif
 
 AEfficiencyCheckerHologramWall::AEfficiencyCheckerHologramWall()
@@ -34,7 +34,14 @@ void AEfficiencyCheckerHologramWall::BeginPlay()
 	{
 		TInlineComponentArray<UWidgetComponent*> widgets;
 
-		GetCheckerBuildable()->GetComponents(widgets);
+		AEfficiencyCheckerBuilding* DefaultBuildable = GetCheckerBuildable();
+		if (!IsValid(DefaultBuildable))
+		{
+			EC_LOG_Warning(TEXT("Unable to resolve the wall Efficiency Checker build class"));
+			return;
+		}
+
+		DefaultBuildable->GetComponents(widgets);
 
 		for (auto widget : widgets)
 		{
@@ -46,6 +53,10 @@ void AEfficiencyCheckerHologramWall::BeginPlay()
 bool AEfficiencyCheckerHologramWall::IsValidHitResult(const FHitResult& hitResult) const
 {
 	const auto defaultBuildable = GetCheckerBuildable();
+	if (!IsValid(defaultBuildable))
+	{
+		return false;
+	}
 
 	bool ret = false;
 
@@ -121,6 +132,11 @@ void AEfficiencyCheckerHologramWall::AdjustForGround(FVector& out_adjustedLocati
 	FVector direction;
 
 	const auto defaultBuildable = GetCheckerBuildable();
+	if (!IsValid(defaultBuildable))
+	{
+		Super::AdjustForGround(out_adjustedLocation, out_adjustedRotation);
+		return;
+	}
 
 	if (defaultBuildable->resourceForm == EResourceForm::RF_SOLID)
 	{
@@ -346,7 +362,7 @@ void AEfficiencyCheckerHologramWall::ScrollRotate(int32 delta, int32 step)
 
 AEfficiencyCheckerBuilding* AEfficiencyCheckerHologramWall::GetCheckerBuildable() const
 {
-	if (mBuildClass->IsChildOf(AEfficiencyCheckerBuilding::StaticClass()))
+	if (mBuildClass && mBuildClass->IsChildOf(AEfficiencyCheckerBuilding::StaticClass()))
 	{
 		AEfficiencyCheckerBuilding* cdo = mBuildClass->GetDefaultObject<AEfficiencyCheckerBuilding>();
 
@@ -358,5 +374,5 @@ AEfficiencyCheckerBuilding* AEfficiencyCheckerHologramWall::GetCheckerBuildable(
 
 
 #ifndef OPTIMIZE
-#pragma optimize("", on)
+UE_ENABLE_OPTIMIZATION_SHIP
 #endif

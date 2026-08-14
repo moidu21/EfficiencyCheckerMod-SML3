@@ -65,6 +65,10 @@ public:
 	TObjectPtr<class AFGBuildablePipeline> pipelineToSplit = nullptr;
 	float pipelineSplitOffset = 0;
 
+	/** Exact belt or lift selected when this checker was placed. */
+	UPROPERTY(SaveGame)
+	TObjectPtr<class AFGBuildableConveyorBase> conveyorToMonitor = nullptr;
+
 	// ReSharper disable once CommentTypo
 	//UFUNCTION(BlueprintCallable, BlueprintPure = true, Category = "EfficiencyChecker")
 	//static UFGFactoryConnectionComponent* GetComponentConnection(UFGFactoryConnectionComponent* component);
@@ -76,6 +80,17 @@ public:
 	UFUNCTION(BlueprintCallable, Category="EfficiencyChecker")
 	virtual void SetCustomRequiredOutput(bool enabled, float value);
 	virtual void Server_SetCustomRequiredOutput(bool enabled, float value);
+
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category="EfficiencyChecker")
+	bool IsSinkDetected() const { return sinkDetected; }
+
+	/** Text intended for the checker's Required Output field. */
+	UFUNCTION(BlueprintCallable, BlueprintPure, Category="EfficiencyChecker")
+	FText GetRequiredOutputDisplayText() const;
+
+	/** Replays the latest replicated values to local Blueprint widget listeners. */
+	UFUNCTION(BlueprintCallable, Category="EfficiencyChecker")
+	void BroadcastCurrentSnapshot();
 
 	UFUNCTION(BlueprintCallable, Category="EfficiencyChecker")
 	virtual void SetAutoUpdateMode(EAutoUpdateType in_autoUpdateMode);
@@ -137,7 +152,9 @@ public:
 	UPROPERTY(BlueprintAssignable, Category = "EfficiencyChecker")
 	FUpdateItemEvent OnUpdateItem;
 
-	UFUNCTION(Category = "EfficiencyChecker", NetMulticast, Reliable)
+	// Display refreshes are snapshots. They must not block the reliable channel
+	// while hundreds of saved checkers are initialized for a joining client.
+	UFUNCTION(Category = "EfficiencyChecker", NetMulticast, Unreliable)
 	virtual void UpdateItem
 	(
 		UPARAM(DisplayName = "Injected Input") float in_injectedInput,
@@ -201,8 +218,20 @@ public:
 	UPROPERTY(BlueprintReadOnly, SaveGame, Replicated)
 	bool customRequiredOutput = false;
 
+	/** True when the downstream conveyor graph reaches an AWESOME Sink. */
+	UPROPERTY(BlueprintReadOnly, SaveGame, Replicated)
+	bool sinkDetected = false;
+
 	UPROPERTY(BlueprintReadOnly, SaveGame, Replicated)
 	bool overflow = false;
+
+	/**
+	 * Reliable property-replication trigger for the UI. UpdateItem remains an
+	 * inexpensive unreliable multicast, but losing it can no longer leave an
+	 * open client widget permanently stale.
+	 */
+	UPROPERTY(ReplicatedUsing = OnRep_DisplayRevision)
+	uint32 displayRevision = 0;
 
 	UPROPERTY(BlueprintReadOnly, SaveGame, Replicated)
 	EAutoUpdateType autoUpdateMode = EAutoUpdateType::AUT_USE_DEFAULT;
@@ -212,11 +241,11 @@ public:
 
 	UPROPERTY(BlueprintReadOnly, SaveGame)
 	// ReSharper disable once IdentifierTypo
-	TSet<AFGBuildable*> connectedBuildables;
+	TSet<TObjectPtr<AFGBuildable>> connectedBuildables;
 
 	UPROPERTY(BlueprintReadOnly, SaveGame)
 	// ReSharper disable once IdentifierTypo
-	TSet<AFGBuildable*> pendingBuildables;
+	TSet<TObjectPtr<AFGBuildable>> pendingBuildables;
 
 	UPROPERTY(BlueprintReadWrite, SaveGame, Replicated)
 	TObjectPtr<class AFGBuildablePipelineAttachment> innerPipelineAttachment = nullptr;
@@ -247,17 +276,37 @@ public:
 	}
 
 protected:
+	friend class AEfficiencyCheckerConfiguration;
+	friend class UEfficiencyCheckerUpdateSubsystem;
+
+	/** Heavy graph traversal, called only by the centralized server scheduler. */
+	void ExecuteScheduledUpdate
+	(
+		bool keepCustomInput,
+		bool hasCustomInjectedInput,
+		float in_customInjectedInput,
+		bool keepCustomOutput,
+		bool hasCustomRequiredOutput,
+		float in_customRequiredOutput,
+		bool includeProductionDetails
+	);
+
+	UFUNCTION()
+	void OnRep_DisplayRevision();
+
+	void MarkDisplaySnapshotDirty();
+
 	static void setPendingPotentialCallback(class AFGBuildableFactory* buildable, float potential);
 	static void setPendingProductionBoostCallback(class AFGBuildableFactory* buildable, float productionBoost);
 
-	void addOnDestroyBindings(const TSet<AFGBuildable*>& buildings);
-	void removeOnDestroyBindings(const TSet<AFGBuildable*>& buildings);
+	void addOnDestroyBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings);
+	void removeOnDestroyBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings);
 
-	void removeOnSortRulesChangedDelegateBindings(const TSet<AFGBuildable*>& buildings);
-	void addOnSortRulesChangedDelegateBindings(const TSet<AFGBuildable*>& buildings);
+	void removeOnSortRulesChangedDelegateBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings);
+	void addOnSortRulesChangedDelegateBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings);
 
-	void removeOnRecipeChangedBindings(const TSet<AFGBuildable*>& buildings);
-	void addOnRecipeChangedBindings(const TSet<AFGBuildable*>& buildings);
+	void removeOnRecipeChangedBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings);
+	void addOnRecipeChangedBindings(const TSet<TObjectPtr<AFGBuildable>>& buildings);
 
 	// Called when the game starts or when spawned
 	virtual void BeginPlay() override;

@@ -3,28 +3,44 @@
 
 #include "EfficiencyCheckerHologram.h"
 
-#include "Buildables/FGBuildableConveyorBelt.h"
+#include "Buildables/FGBuildableConveyorBase.h"
 #include "Buildables/FGBuildableFoundation.h"
 #include "Buildables/FGBuildablePipeline.h"
 #include "Components/WidgetComponent.h"
 #include "EfficiencyCheckerBuilding.h"
 #include "FGConstructDisqualifier.h"
 #include "FGPipeConnectionComponent.h"
+#include "Engine/World.h"
+#include "GameFramework/PlayerController.h"
 #include "Util/EfficiencyCheckerConfiguration.h"
 #include "Util/ECMOptimize.h"
 #include "Util/ECMLogging.h"
 #include "GameFramework/Character.h"
 
 #ifndef OPTIMIZE
-#pragma optimize("", off )
+UE_DISABLE_OPTIMIZATION_SHIP
 #endif
 
 FString AEfficiencyCheckerHologram::getAuthorityAndPlayer(const AActor* actor)
 {
+	if (!IsValid(actor))
+	{
+		return TEXT("Invalid actor");
+	}
+
+	FString CharacterName = TEXT("None");
+	if (UWorld* World = actor->GetWorld())
+	{
+		if (const APlayerController* PlayerController = World->GetFirstPlayerController())
+		{
+			CharacterName = GetNameSafe(PlayerController->GetCharacter());
+		}
+	}
+
 	return FString(TEXT("Has Authority = ")) +
 		(actor->HasAuthority() ? TEXT("true") : TEXT("false")) +
 		TEXT(" / Character = ") +
-		actor->GetWorld()->GetFirstPlayerController()->GetCharacter()->GetHumanReadableName();
+		CharacterName;
 }
 
 AEfficiencyCheckerHologram::AEfficiencyCheckerHologram()
@@ -32,7 +48,7 @@ AEfficiencyCheckerHologram::AEfficiencyCheckerHologram()
 {
 	this->mValidHitClasses.Add(AFGBuildableFoundation::StaticClass());
 	this->mValidHitClasses.Add(AEfficiencyCheckerBuilding::StaticClass());
-	this->mValidHitClasses.Add(AFGBuildableConveyorBelt::StaticClass());
+	this->mValidHitClasses.Add(AFGBuildableConveyorBase::StaticClass());
 	this->mValidHitClasses.Add(AFGBuildablePipeline::StaticClass());
 	//this->mScrollMode = EHologramScrollMode::HSM_ROTATE;
 }
@@ -53,6 +69,11 @@ void AEfficiencyCheckerHologram::BeginPlay()
 	if (HasAuthority())
 	{
 		const auto defaultBuildable = GetCheckerBuildable();
+		if (!IsValid(defaultBuildable))
+		{
+			EC_LOG_Warning(TEXT("Unable to resolve the Efficiency Checker build class"));
+			return;
+		}
 
 		TInlineComponentArray<UWidgetComponent*> widgets(defaultBuildable, true);
 		for (auto widget : widgets)
@@ -71,6 +92,10 @@ void AEfficiencyCheckerHologram::BeginPlay()
 bool AEfficiencyCheckerHologram::IsValidHitResult(const FHitResult& hitResult) const
 {
 	const auto defaultBuildable = GetCheckerBuildable();
+	if (!IsValid(defaultBuildable))
+	{
+		return false;
+	}
 
 	bool ret = Super::IsValidHitResult(hitResult);
 
@@ -85,7 +110,7 @@ bool AEfficiencyCheckerHologram::IsValidHitResult(const FHitResult& hitResult) c
 
 	if (!ret)
 	{
-		ret = defaultBuildable->resourceForm == EResourceForm::RF_SOLID && Cast<AFGBuildableConveyorBelt>(hitResult.GetActor());
+		ret = defaultBuildable->resourceForm == EResourceForm::RF_SOLID && Cast<AFGBuildableConveyorBase>(hitResult.GetActor());
 	}
 
 	if (!ret)
@@ -122,6 +147,11 @@ bool AEfficiencyCheckerHologram::IsValidHitResult(const FHitResult& hitResult) c
 void AEfficiencyCheckerHologram::AdjustForGround(FVector& out_adjustedLocation, FRotator& out_adjustedRotation)
 {
 	const auto defaultBuildable = GetCheckerBuildable();
+	if (!IsValid(defaultBuildable))
+	{
+		Super::AdjustForGround(out_adjustedLocation, out_adjustedRotation);
+		return;
+	}
 
 	static float lastCheck = 0;
 
@@ -188,7 +218,7 @@ void AEfficiencyCheckerHologram::AdjustForGround(FVector& out_adjustedLocation, 
 
 	if (!isSnapped && defaultBuildable->resourceForm == EResourceForm::RF_SOLID)
 	{
-		conveyor = Cast<AFGBuildableConveyorBelt>(lastHit_.GetActor());
+		conveyor = Cast<AFGBuildableConveyorBase>(lastHit_.GetActor());
 		if (conveyor)
 		{
 			splitOffset = conveyor->FindOffsetClosestToLocation(lastHit_.Location);
@@ -211,8 +241,9 @@ void AEfficiencyCheckerHologram::AdjustForGround(FVector& out_adjustedLocation, 
 
 			pipeline->GetLocationAndDirectionAtOffset(splitOffset, nearestCoord, direction);
 
-			if (rotationDelta &&
-				(GetWorld()->GetFirstPlayerController()->IsInputKeyDown(EKeys::LeftControl) || GetWorld()->GetFirstPlayerController()->IsInputKeyDown(EKeys::R)))
+			const APlayerController* PlayerController = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr;
+			if (rotationDelta && PlayerController &&
+				(PlayerController->IsInputKeyDown(EKeys::LeftControl) || PlayerController->IsInputKeyDown(EKeys::R)))
 			{
 				rotationDelta = 0;
 			}
@@ -494,22 +525,25 @@ void AEfficiencyCheckerHologram::ConfigureComponents(AFGBuildable* inBuildable) 
 	{
 		newEfficiencyChecker->pipelineToSplit = pipeline;
 		newEfficiencyChecker->pipelineSplitOffset = splitOffset;
+		newEfficiencyChecker->conveyorToMonitor = conveyor;
 
 		const auto defaultBuildable = GetCheckerBuildable();
+		if (IsValid(defaultBuildable))
+		{
+			const auto holoLoc = defaultBuildable->GetActorLocation();
+			const auto holoRot = defaultBuildable->GetActorRotation();
 
-		auto holoLoc = defaultBuildable->GetActorLocation();
-		auto holoRot = defaultBuildable->GetActorRotation();
-
-		EC_LOG_Display_Condition(*getTagName(), TEXT("Hologram position: x = "), holoLoc.X, TEXT(" / y = "), holoLoc.Y, TEXT(" / z = "), holoLoc.Z);
-		EC_LOG_Display_Condition(
-			*getTagName(),
-			TEXT("Hologram rotation: pitch = "),
-			holoRot.Pitch,
-			TEXT(" / yaw = "),
-			holoRot.Yaw,
-			TEXT(" / roll = "),
-			holoRot.Roll
-			);
+			EC_LOG_Display_Condition(*getTagName(), TEXT("Hologram position: x = "), holoLoc.X, TEXT(" / y = "), holoLoc.Y, TEXT(" / z = "), holoLoc.Z);
+			EC_LOG_Display_Condition(
+				*getTagName(),
+				TEXT("Hologram rotation: pitch = "),
+				holoRot.Pitch,
+				TEXT(" / yaw = "),
+				holoRot.Yaw,
+				TEXT(" / roll = "),
+				holoRot.Roll
+				);
+		}
 
 		auto newCheckLoc = newEfficiencyChecker->GetActorLocation();
 		auto newCheckRot = newEfficiencyChecker->GetActorRotation();
@@ -568,7 +602,7 @@ void AEfficiencyCheckerHologram::ScrollRotate(int32 delta, int32 step)
 
 AEfficiencyCheckerBuilding* AEfficiencyCheckerHologram::GetCheckerBuildable() const
 {
-	if (mBuildClass->IsChildOf(AEfficiencyCheckerBuilding::StaticClass()))
+	if (mBuildClass && mBuildClass->IsChildOf(AEfficiencyCheckerBuilding::StaticClass()))
 	{
 		AEfficiencyCheckerBuilding* cdo = mBuildClass->GetDefaultObject<AEfficiencyCheckerBuilding>();
 
@@ -579,5 +613,5 @@ AEfficiencyCheckerBuilding* AEfficiencyCheckerHologram::GetCheckerBuildable() co
 }
 
 #ifndef OPTIMIZE
-#pragma optimize("", on)
+UE_ENABLE_OPTIMIZATION_SHIP
 #endif

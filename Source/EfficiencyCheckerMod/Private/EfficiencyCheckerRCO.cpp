@@ -3,14 +3,36 @@
 #include "Logic/EfficiencyCheckerLogic.h"
 #include "EfficiencyCheckerEquipment.h"
 #include "EfficiencyCheckerBuilding.h"
+#include "TeleportEfficiencySubsystem.h"
+#include "Engine/World.h"
 #include "FGPlayerController.h"
+#include "FGCharacterPlayer.h"
 #include "Net/UnrealNetwork.h"
 #include "Util/ECMOptimize.h"
 #include "Util/ECMLogging.h"
 
 #ifndef OPTIMIZE
-#pragma optimize("", off )
+UE_DISABLE_OPTIMIZATION_SHIP
 #endif
+
+namespace
+{
+	bool IsSafeDisplayRate(const float Value)
+	{
+		return FMath::IsFinite(Value) && Value >= 0.0f && Value <= 1.0e12f;
+	}
+
+	bool CanPlayerInteractWithChecker(
+		const UEfficiencyCheckerRCO* RCO,
+		const AEfficiencyCheckerBuilding* Checker)
+	{
+		const AFGCharacterPlayer* Player = RCO ? RCO->GetOwnerPlayerCharacter() : nullptr;
+		return IsValid(Player) && IsValid(Checker) &&
+			Player->GetWorld() == Checker->GetWorld() &&
+			FVector::DistSquared(Player->GetActorLocation(), Checker->GetActorLocation()) <=
+				FMath::Square(5000.0f);
+	}
+}
 
 void UEfficiencyCheckerRCO::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
 {
@@ -21,16 +43,23 @@ void UEfficiencyCheckerRCO::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>
 
 UEfficiencyCheckerRCO* UEfficiencyCheckerRCO::getRCO(UWorld* world)
 {
-	auto rco = Cast<UEfficiencyCheckerRCO>(
-		Cast<AFGPlayerController>(world->GetFirstPlayerController())->GetRemoteCallObjectOfClass(UEfficiencyCheckerRCO::StaticClass())
-		);
+	if (!IsValid(world))
+	{
+		return nullptr;
+	}
 
-	return rco;
+	AFGPlayerController* PlayerController = Cast<AFGPlayerController>(world->GetFirstPlayerController());
+	if (!IsValid(PlayerController))
+	{
+		return nullptr;
+	}
+
+	return Cast<UEfficiencyCheckerRCO>(PlayerController->GetRemoteCallObjectOfClass(UEfficiencyCheckerRCO::StaticClass()));
 }
 
 void UEfficiencyCheckerRCO::UpdateBuildingRPC_Implementation(AEfficiencyCheckerBuilding* efficiencyChecker, AFGBuildable* newBuildable)
 {
-	if (efficiencyChecker && efficiencyChecker->HasAuthority())
+	if (IsValid(efficiencyChecker) && efficiencyChecker->HasAuthority())
 	{
 		efficiencyChecker->Server_UpdateBuilding(newBuildable);
 	}
@@ -38,7 +67,11 @@ void UEfficiencyCheckerRCO::UpdateBuildingRPC_Implementation(AEfficiencyCheckerB
 
 bool UEfficiencyCheckerRCO::UpdateBuildingRPC_Validate(AEfficiencyCheckerBuilding* efficiencyChecker, AFGBuildable* newBuildable)
 {
-	return !!efficiencyChecker;
+	// A freshly placed or dismantled replicated actor can legitimately be unresolved
+	// when this reliable RPC reaches the server. Returning false from an Unreal RPC
+	// validator closes the client's connection, so transient object references are
+	// handled defensively by the implementation instead.
+	return true;
 }
 
 void UEfficiencyCheckerRCO::UpdateConnectedProductionRPC_Implementation
@@ -53,7 +86,9 @@ void UEfficiencyCheckerRCO::UpdateConnectedProductionRPC_Implementation
 	bool includeProductionDetails
 )
 {
-	if (efficiencyChecker && efficiencyChecker->HasAuthority())
+	if (CanPlayerInteractWithChecker(this, efficiencyChecker) && efficiencyChecker->HasAuthority() &&
+		(!hasCustomInjectedInput || IsSafeDisplayRate(in_customInjectedInput)) &&
+		(!hasCustomRequiredOutput || IsSafeDisplayRate(in_customRequiredOutput)))
 	{
 		efficiencyChecker->Server_UpdateConnectedProduction(
 			keepCustomInput,
@@ -79,12 +114,12 @@ bool UEfficiencyCheckerRCO::UpdateConnectedProductionRPC_Validate
 	bool includeProductionDetails
 )
 {
-	return !!efficiencyChecker;
+	return true;
 }
 
 void UEfficiencyCheckerRCO::RemoveBuildingRPC_Implementation(AEfficiencyCheckerBuilding* efficiencyChecker, AFGBuildable* buildable)
 {
-	if (efficiencyChecker && efficiencyChecker->HasAuthority())
+	if (IsValid(efficiencyChecker) && efficiencyChecker->HasAuthority())
 	{
 		efficiencyChecker->Server_RemoveBuilding(buildable);
 	}
@@ -92,12 +127,12 @@ void UEfficiencyCheckerRCO::RemoveBuildingRPC_Implementation(AEfficiencyCheckerB
 
 bool UEfficiencyCheckerRCO::RemoveBuildingRPC_Validate(AEfficiencyCheckerBuilding* efficiencyChecker, AFGBuildable* buildable)
 {
-	return !!efficiencyChecker;
+	return true;
 }
 
 void UEfficiencyCheckerRCO::AddPendingBuildingRPC_Implementation(AEfficiencyCheckerBuilding* efficiencyChecker, AFGBuildable* buildable)
 {
-	if (efficiencyChecker && efficiencyChecker->HasAuthority())
+	if (IsValid(efficiencyChecker) && efficiencyChecker->HasAuthority())
 	{
 		efficiencyChecker->Server_AddPendingBuilding(buildable);
 	}
@@ -105,12 +140,13 @@ void UEfficiencyCheckerRCO::AddPendingBuildingRPC_Implementation(AEfficiencyChec
 
 bool UEfficiencyCheckerRCO::AddPendingBuildingRPC_Validate(AEfficiencyCheckerBuilding* efficiencyChecker, AFGBuildable* buildable)
 {
-	return !!efficiencyChecker;
+	return true;
 }
 
 void UEfficiencyCheckerRCO::SetCustomInjectedInputRPC_Implementation(AEfficiencyCheckerBuilding* efficiencyChecker, bool enabled, float value)
 {
-	if (efficiencyChecker && efficiencyChecker->HasAuthority())
+	if (CanPlayerInteractWithChecker(this, efficiencyChecker) && efficiencyChecker->HasAuthority() &&
+		(!enabled || IsSafeDisplayRate(value)))
 	{
 		efficiencyChecker->SetCustomInjectedInput(enabled, value);
 	}
@@ -118,12 +154,13 @@ void UEfficiencyCheckerRCO::SetCustomInjectedInputRPC_Implementation(AEfficiency
 
 bool UEfficiencyCheckerRCO::SetCustomInjectedInputRPC_Validate(AEfficiencyCheckerBuilding* efficiencyChecker, bool enabled, float value)
 {
-	return !!efficiencyChecker;
+	return true;
 }
 
 void UEfficiencyCheckerRCO::SetCustomRequiredOutputRPC_Implementation(AEfficiencyCheckerBuilding* efficiencyChecker, bool enabled, float value)
 {
-	if (efficiencyChecker && efficiencyChecker->HasAuthority())
+	if (CanPlayerInteractWithChecker(this, efficiencyChecker) && efficiencyChecker->HasAuthority() &&
+		(!enabled || IsSafeDisplayRate(value)))
 	{
 		efficiencyChecker->SetCustomRequiredOutput(enabled, value);
 	}
@@ -131,12 +168,13 @@ void UEfficiencyCheckerRCO::SetCustomRequiredOutputRPC_Implementation(AEfficienc
 
 bool UEfficiencyCheckerRCO::SetCustomRequiredOutputRPC_Validate(AEfficiencyCheckerBuilding* efficiencyChecker, bool enabled, float value)
 {
-	return !!efficiencyChecker;
+	return true;
 }
 
 void UEfficiencyCheckerRCO::SetAutoUpdateModeRPC_Implementation(class AEfficiencyCheckerBuilding* efficiencyChecker, EAutoUpdateType autoUpdateMode)
 {
-	if (efficiencyChecker && efficiencyChecker->HasAuthority())
+	if (CanPlayerInteractWithChecker(this, efficiencyChecker) && efficiencyChecker->HasAuthority() &&
+		autoUpdateMode != EAutoUpdateType::AUT_INVALID)
 	{
 		efficiencyChecker->SetAutoUpdateMode(autoUpdateMode);
 	}
@@ -144,12 +182,13 @@ void UEfficiencyCheckerRCO::SetAutoUpdateModeRPC_Implementation(class AEfficienc
 
 bool UEfficiencyCheckerRCO::SetAutoUpdateModeRPC_Validate(class AEfficiencyCheckerBuilding* efficiencyChecker, EAutoUpdateType autoUpdateMode)
 {
-	return !!efficiencyChecker;
+	return true;
 }
 
 void UEfficiencyCheckerRCO::SetMachineStatusIncludeTypeRPC_Implementation(class AEfficiencyCheckerBuilding* efficiencyChecker, int32 machineStatusIncludeType)
 {
-	if (efficiencyChecker && efficiencyChecker->HasAuthority())
+	if (CanPlayerInteractWithChecker(this, efficiencyChecker) && efficiencyChecker->HasAuthority() &&
+		(machineStatusIncludeType & ~TO_EMachineStatusIncludeType(EMachineStatusIncludeType::MSIT_All)) == 0)
 	{
 		efficiencyChecker->SetMachineStatusIncludeType(machineStatusIncludeType);
 	}
@@ -157,12 +196,37 @@ void UEfficiencyCheckerRCO::SetMachineStatusIncludeTypeRPC_Implementation(class 
 
 bool UEfficiencyCheckerRCO::SetMachineStatusIncludeTypeRPC_Validate(class AEfficiencyCheckerBuilding* efficiencyChecker, int32 machineStatusIncludeType)
 {
-	return !!efficiencyChecker;
+	return true;
+}
+
+void UEfficiencyCheckerRCO::RecalculateTeleportFrequencyRPC_Implementation(AActor* TeleportEndpoint)
+{
+	const AFGCharacterPlayer* Player = GetOwnerPlayerCharacter();
+	if (!IsValid(Player) || !IsValid(TeleportEndpoint) ||
+		Player->GetWorld() != TeleportEndpoint->GetWorld() ||
+		FVector::DistSquared(Player->GetActorLocation(), TeleportEndpoint->GetActorLocation()) >
+			FMath::Square(5000.0f))
+	{
+		return;
+	}
+
+	if (UECMTeleportEfficiencySubsystem* Subsystem =
+		TeleportEndpoint->GetWorld()->GetSubsystem<UECMTeleportEfficiencySubsystem>())
+	{
+		Subsystem->RequestEndpointRecalculation(TeleportEndpoint);
+	}
+}
+
+bool UEfficiencyCheckerRCO::RecalculateTeleportFrequencyRPC_Validate(AActor*)
+{
+	// Invalid or stale replicated references are ignored by the implementation;
+	// never disconnect a client for a building dismantled in the same frame.
+	return true;
 }
 
 void UEfficiencyCheckerRCO::PrimaryFirePressedPC_Implementation(class AEfficiencyCheckerEquipment* efficiencyCheckerEquip, AFGBuildable* targetBuildable)
 {
-	if (efficiencyCheckerEquip && efficiencyCheckerEquip->HasAuthority())
+	if (IsValid(efficiencyCheckerEquip) && efficiencyCheckerEquip->HasAuthority())
 	{
 		efficiencyCheckerEquip->PrimaryFirePressed_Server(targetBuildable);
 	}
@@ -170,9 +234,9 @@ void UEfficiencyCheckerRCO::PrimaryFirePressedPC_Implementation(class AEfficienc
 
 bool UEfficiencyCheckerRCO::PrimaryFirePressedPC_Validate(class AEfficiencyCheckerEquipment* efficiencyCheckerEquip, AFGBuildable* targetBuildable)
 {
-	return !!efficiencyCheckerEquip;
+	return true;
 }
 
 #ifndef OPTIMIZE
-#pragma optimize("", on)
+UE_ENABLE_OPTIMIZATION_SHIP
 #endif

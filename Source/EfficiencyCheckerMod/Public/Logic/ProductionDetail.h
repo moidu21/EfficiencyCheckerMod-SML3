@@ -17,7 +17,7 @@ public:
 	float multiplier = 1;
 
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="EfficiencyCheckerLogic|ProductionDetail")
-	int amount = 0;
+	int32 amount = 0;
 
 public:
 	// FORCEINLINE ~FProductionDetail() = default;

@@ -1,5 +1,6 @@
 ﻿#include "Logic/EfficiencyCheckerLogic2.h"
 #include "Util/ECMOptimize.h"
+#include "Util/Helpers.h"
 #include "EfficiencyCheckerBuilding.h"
 #include "FGBuildableSubsystem.h"
 #include "FGRailroadSubsystem.h"
@@ -25,7 +26,6 @@
 #include "Kismet/GameplayStatics.h"
 #include "Logic/CollectSettings.h"
 #include "Logic/EfficiencyCheckerLogic.h"
-#include "Patching/NativeHookManager.h"
 #include "Resources/FGEquipmentDescriptor.h"
 #include "Util/ECMLogging.h"
 #include "Util/EfficiencyCheckerConfiguration.h"
@@ -34,19 +34,20 @@
 
 #include "FGBuildablePowerBooster.h"
 #include "FGTrainPlatformConnection.h"
-#include "ScreenPass.h"
 #include "UFGItemDescriptorPowerBoosterFuel.h"
 #include "Buildables/FGBuildableFactorySimpleProducer.h"
 #include "Buildables/FGBuildablePipelinePump.h"
 #include "Buildables/FGBuildablePortal.h"
 #include "Buildables/FGBuildableSplitterSmart.h"
+#include "FGPipeConnectionComponent.h"
 #include "Reflection/BlueprintReflectionLibrary.h"
+#include "Reflection/ReflectionHelper.h"
 #include "Resources/FGItemDescriptorNuclearFuel.h"
 #include "Subsystems/CommonInfoSubsystem.h"
 #include "Util/MarcioCommonLibsUtils.h"
 
 #ifndef OPTIMIZE
-#pragma optimize("", off )
+UE_DISABLE_OPTIMIZATION_SHIP
 #endif
 
 bool (*AEfficiencyCheckerLogic2::containsActor)(const std::map<AActor*, TSet<TSubclassOf<UFGItemDescriptor>>>& seenActors, AActor* actor) = &AEfficiencyCheckerLogic::containsActor;
@@ -63,6 +64,7 @@ EPipeConnectionType (*AEfficiencyCheckerLogic2::getConnectedPipeConnectionType)
 
 void AEfficiencyCheckerLogic2::EndPlay(const EEndPlayReason::Type EndPlayReason)
 {
+	Super::EndPlay(EndPlayReason);
 }
 
 void lodAttachmentConnector(CollectSettings& collectSettings, UFGConnectionComponent* connection)
@@ -73,6 +75,259 @@ void lodAttachmentConnector(CollectSettings& collectSettings, UFGConnectionCompo
 		TEXT("    Collecting from "),
 		*connection->GetName()
 		);
+}
+
+namespace
+{
+	constexpr float PipeEndpointSearchTolerance = 5.0f;
+	constexpr float PipeEndpointCellSize = 10.0f;
+
+	struct FPipeEndpointSpatialCache
+	{
+		TWeakObjectPtr<UWorld> World;
+		float RebuiltAt = -TNumericLimits<float>::Max();
+		TMap<FIntVector, TArray<TWeakObjectPtr<UFGPipeConnectionComponent>>> ConnectionsByCell;
+	};
+
+	FPipeEndpointSpatialCache PipeEndpointSpatialCache;
+
+	FIntVector GetPipeEndpointCell(const FVector& location)
+	{
+		return FIntVector(
+			FMath::FloorToInt(location.X / PipeEndpointCellSize),
+			FMath::FloorToInt(location.Y / PipeEndpointCellSize),
+			FMath::FloorToInt(location.Z / PipeEndpointCellSize)
+			);
+	}
+
+	void RefreshPipeEndpointSpatialCache(UWorld* world)
+	{
+		if (!IsValid(world))
+		{
+			return;
+		}
+
+		const float now = world->GetTimeSeconds();
+		if (PipeEndpointSpatialCache.World.Get() == world &&
+			now >= PipeEndpointSpatialCache.RebuiltAt &&
+			now - PipeEndpointSpatialCache.RebuiltAt < 2.0f)
+		{
+			return;
+		}
+
+		AFGBuildableSubsystem* buildableSubsystem = AFGBuildableSubsystem::Get(world);
+		if (!IsValid(buildableSubsystem))
+		{
+			return;
+		}
+
+		PipeEndpointSpatialCache.World = world;
+		PipeEndpointSpatialCache.RebuiltAt = now;
+		PipeEndpointSpatialCache.ConnectionsByCell.Empty();
+
+		for (AFGBuildable* buildable : buildableSubsystem->GetAllBuildablesRef())
+		{
+			if (!IsValid(buildable))
+			{
+				continue;
+			}
+
+			TInlineComponentArray<UFGPipeConnectionComponent*> pipeConnections(buildable);
+			for (UFGPipeConnectionComponent* pipeConnection : pipeConnections)
+			{
+				if (!IsValid(pipeConnection))
+				{
+					continue;
+				}
+
+				const FVector location = pipeConnection->GetConnectorLocation(false);
+				PipeEndpointSpatialCache.ConnectionsByCell.FindOrAdd(GetPipeEndpointCell(location)).Add(pipeConnection);
+			}
+		}
+	}
+
+	UFGPipeConnectionComponent* FindSpatiallySnappedPipeConnection(UFGPipeConnectionComponent* component)
+	{
+		if (!IsValid(component) || !IsValid(component->GetWorld()))
+		{
+			return nullptr;
+		}
+
+		RefreshPipeEndpointSpatialCache(component->GetWorld());
+
+		const FVector location = component->GetConnectorLocation(false);
+		const FVector normal = component->GetConnectorNormal().GetSafeNormal();
+		const FIntVector originCell = GetPipeEndpointCell(location);
+		UFGPipeConnectionComponent* closestConnection = nullptr;
+		float closestDistanceSquared = FMath::Square(PipeEndpointSearchTolerance);
+
+		for (int32 x = -1; x <= 1; ++x)
+		{
+			for (int32 y = -1; y <= 1; ++y)
+			{
+				for (int32 z = -1; z <= 1; ++z)
+				{
+					const FIntVector cell = originCell + FIntVector(x, y, z);
+					const TArray<TWeakObjectPtr<UFGPipeConnectionComponent>>* candidates =
+						PipeEndpointSpatialCache.ConnectionsByCell.Find(cell);
+					if (candidates == nullptr)
+					{
+						continue;
+					}
+
+					for (const TWeakObjectPtr<UFGPipeConnectionComponent>& candidatePtr : *candidates)
+					{
+						UFGPipeConnectionComponent* candidate = candidatePtr.Get();
+						if (!IsValid(candidate) || candidate == component ||
+							candidate->GetOwner() == component->GetOwner())
+						{
+							continue;
+						}
+
+						const float distanceSquared = FVector::DistSquared(
+							location,
+							candidate->GetConnectorLocation(false)
+							);
+						const float facing = FVector::DotProduct(
+							normal,
+							candidate->GetConnectorNormal().GetSafeNormal()
+							);
+
+						if (distanceSquared <= closestDistanceSquared && facing <= -0.9f)
+						{
+							closestDistanceSquared = distanceSquared;
+							closestConnection = candidate;
+						}
+					}
+				}
+			}
+		}
+
+		return closestConnection;
+	}
+}
+
+/**
+ * Inline pipe attachments (notably pumps/valves and rebuilt pipe sections) can
+ * occasionally leave two compatible connection components geometrically snapped
+ * together while the replicated direct connection pointer is null.  The fluid
+ * simulation can still expose the neighbouring pipe network, but a graph walk
+ * based only on IsConnected()/GetConnection() stops at that invisible seam.
+ *
+ * Only recover a compatible component at the exact connector location (5 cm
+ * tolerance).  This deliberately does not bridge visibly separated/open pipes.
+ */
+UFGPipeConnectionComponent* resolvePipeConnection(UFGPipeConnectionComponent* component)
+{
+	if (!IsValid(component))
+	{
+		return nullptr;
+	}
+
+	if (UFGPipeConnectionComponent* directConnection = component->GetPipeConnection(); IsValid(directConnection))
+	{
+		return directConnection;
+	}
+
+	// FindCompatibleOverlappingConnection can return the component passed as the
+	// search origin.  Exclude it explicitly; otherwise a visually seamless pair
+	// of pipe ends is never considered after loading a save where the replicated
+	// direct pointer was lost.
+	TSet<UFGPipeConnectionComponentBase*> ignoredConnections;
+	ignoredConnections.Add(component);
+
+	UFGPipeConnectionComponent* overlappingConnection = nullptr;
+	for (int32 attempt = 0; attempt < 8 && !IsValid(overlappingConnection); ++attempt)
+	{
+		auto candidate = Cast<UFGPipeConnectionComponent>(
+			UFGPipeConnectionComponentBase::FindCompatibleOverlappingConnection(
+				component,
+				component->GetConnectorLocation(false),
+				nullptr,
+				PipeEndpointSearchTolerance,
+				ignoredConnections
+				)
+			);
+
+		if (!IsValid(candidate))
+		{
+			break;
+		}
+
+		ignoredConnections.Add(candidate);
+		const float facing = FVector::DotProduct(
+			component->GetConnectorNormal().GetSafeNormal(),
+			candidate->GetConnectorNormal().GetSafeNormal()
+			);
+		if (candidate->GetOwner() != component->GetOwner() && facing <= -0.9f)
+		{
+			overlappingConnection = candidate;
+		}
+	}
+
+	// Some old saves contain coincident ends with stale/different network IDs.
+	// Compatibility rejects those even though they are only millimetres apart.
+	// The raw overlap fallback remains deliberately strict: another owner,
+	// opposite-facing connector and at most 5 cm from the current endpoint.
+	for (int32 attempt = 0; attempt < 8 && !IsValid(overlappingConnection); ++attempt)
+	{
+		auto candidate = Cast<UFGPipeConnectionComponent>(
+			UFGPipeConnectionComponentBase::FindOverlappingConnection(
+				component,
+				component->GetConnectorLocation(false),
+				nullptr,
+				PipeEndpointSearchTolerance,
+				ignoredConnections
+				)
+			);
+
+		if (!IsValid(candidate))
+		{
+			break;
+		}
+
+		ignoredConnections.Add(candidate);
+		const float facing = FVector::DotProduct(
+			component->GetConnectorNormal().GetSafeNormal(),
+			candidate->GetConnectorNormal().GetSafeNormal()
+			);
+		if (candidate->GetOwner() != component->GetOwner() && facing <= -0.9f &&
+			FVector::DistSquared(component->GetConnectorLocation(false), candidate->GetConnectorLocation(false)) <= FMath::Square(PipeEndpointSearchTolerance))
+		{
+			overlappingConnection = candidate;
+		}
+	}
+
+	// FindOverlappingConnection only sees components registered in its local
+	// overlap query.  On long, loaded networks some old pipe ends are absent from
+	// that query even though their transforms are exactly snapped.  Search a
+	// world-wide spatial index of every buildable pipe endpoint as the final,
+	// strictly bounded fallback.
+	if (!IsValid(overlappingConnection))
+	{
+		overlappingConnection = FindSpatiallySnappedPipeConnection(component);
+	}
+
+	if (IsValid(overlappingConnection))
+	{
+		EC_LOG_Display_Condition(
+			TEXT("Recovered overlapping pipe link: "),
+			*component->GetOwner()->GetName(), TEXT("."), *component->GetName(),
+			TEXT(" -> "), *overlappingConnection->GetOwner()->GetName(), TEXT("."), *overlappingConnection->GetName()
+			);
+
+		return overlappingConnection;
+	}
+
+	const int32 networkId = component->GetPipeNetworkID();
+	const FVector connectorLocation = component->GetConnectorLocation(false);
+	EC_LOG_Display_Condition(
+		TEXT("Unresolved direct pipe endpoint: "),
+		*component->GetOwner()->GetName(), TEXT("."), *component->GetName(),
+		TEXT(" network "), networkId, TEXT(" at "), *connectorLocation.ToString()
+		);
+
+	return nullptr;
 }
 
 inline void applyDiscounts(const FString& indent, const MAP_ITEM_FLOAT& itemsToDiscount, MAP_ITEM_FLOAT& itemAmountMap, EResourceForm form)
@@ -223,7 +478,7 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 
 				collectSettings.SetConnector(conveyor->GetConnection0()->GetConnection());
 
-				collectSettings.SetLimitedThroughput(FMath::Min(collectSettings.GetLimitedThroughput(), conveyor->GetSpeed() / 2));
+				collectSettings.SetLimitedThroughput(FMath::Min(collectSettings.GetLimitedThroughput(), AEfficiencyCheckerLogic::getConveyorThroughput(conveyor)));
 
 				EC_LOG_Display_Condition(*collectSettings.GetIndent(), *conveyor->GetName(), TEXT(" limited at "), collectSettings.GetLimitedThroughput(), TEXT(" items/minute"));
 
@@ -270,6 +525,7 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 			AFGBuildable* buildable = nullptr;
 
 			std::map<UFGFactoryConnectionComponent*, FComponentFilter> inputComponents, outputComponents;
+			const bool isItemTeleportReceiver = commonInfoSubsystem->IsItemTeleportReceiver(owner);
 
 			if (!buildable && commonInfoSubsystem->IsUndergroundSplitter(owner))
 			{
@@ -278,6 +534,17 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 					buildable = undergroundBelt;
 
 					handleUndergroundBeltsComponents(commonInfoSubsystem, undergroundBelt, collectSettings, inputComponents, outputComponents);
+				}
+			}
+
+			// A receiver has no physical link to its emitters. Rebuild its logical
+			// inputs from every emitter using the same TeleportItem frequency.
+			if (!buildable && isItemTeleportReceiver)
+			{
+				if (auto itemTeleportReceiver = Cast<AFGBuildableFactory>(owner))
+				{
+					buildable = itemTeleportReceiver;
+					handleItemTeleport(commonInfoSubsystem, itemTeleportReceiver, collectSettings, inputComponents, outputComponents, true);
 				}
 			}
 
@@ -398,7 +665,7 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 						)
 					);
 
-				if (inputComponents.size() == 1 && outputComponents.size() == 1)
+				if (!isItemTeleportReceiver && inputComponents.size() == 1 && outputComponents.size() == 1)
 				{
 					collectSettings.GetConnected().Add(buildable);
 
@@ -425,8 +692,18 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 				}
 				else
 				{
+					struct FTeleportBranchResult
+					{
+						MAP_ITEM_FLOAT InjectedInput;
+						float Capacity = 0.0f;
+						TSet<AActor*> Actors;
+						FVector SinkLocation = FVector::ZeroVector;
+					};
+
+					TArray<FTeleportBranchResult> teleportBranches;
+					const MAP_ACTOR_ITEM teleportBaseSeenActors = collectSettings.GetSeenActors();
 					bool firstConnection = true;
-					float limitedThroughput = 0;
+					float limitedThroughput = 0.0f;
 
 					for (const auto& connectionEntry : inputComponents)
 					{
@@ -459,10 +736,25 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 
 						CollectSettings tempCollectSettings(collectSettings);
 						tempCollectSettings.SetConnector(connection->GetConnection(), true);
-						tempCollectSettings.SetLimitedThroughput(collectSettings.GetLimitedThroughput(), true);
+						// A remote emitter is not limited by the belt after the receiver. Its
+						// complete physical input network (belts, lifts, mergers, splitters,
+						// storages and filters) establishes the branch capacity.
+						tempCollectSettings.SetLimitedThroughput(
+							isItemTeleportReceiver ? TNumericLimits<float>::Max() : collectSettings.GetLimitedThroughput(),
+							true
+							);
 						tempCollectSettings.SetIndent(collectSettings.GetIndent() + TEXT("        "), true);
 						tempCollectSettings.SetLevel(collectSettings.GetLevel() + 1, true);
 						tempCollectSettings.SetCurrentFilter(FComponentFilter::combineFilters(collectSettings.GetCurrentFilter(), connectionEntry.second), true);
+
+						if (isItemTeleportReceiver)
+						{
+							// Branches are analysed independently first. They are grouped again
+							// below when their upstream actor sets overlap, which prevents a miner
+							// shared through a splitter from being counted more than once.
+							tempCollectSettings.SetInjectedInput(MAP_ITEM_FLOAT(), true);
+							tempCollectSettings.SetSeenActors(teleportBaseSeenActors, true);
+						}
 
 						collectInput(commonInfoSubsystem, tempCollectSettings);
 
@@ -471,7 +763,30 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 							return;
 						}
 
-						if (firstConnection)
+						if (isItemTeleportReceiver)
+						{
+							FTeleportBranchResult& branch = teleportBranches.AddDefaulted_GetRef();
+							branch.InjectedInput = tempCollectSettings.GetInjectedInput();
+							branch.Capacity = tempCollectSettings.GetLimitedThroughput();
+							if (!FMath::IsFinite(branch.Capacity) || branch.Capacity >= TNumericLimits<float>::Max() / 2.0f)
+							{
+								branch.Capacity = FMath::Max(0.0f, tempCollectSettings.GetInjectedInputTotal());
+							}
+							else
+							{
+								branch.Capacity = FMath::Max(0.0f, branch.Capacity);
+							}
+							branch.SinkLocation = connection->GetOwner()->GetActorLocation();
+
+							for (const auto& seenEntry : tempCollectSettings.GetSeenActors())
+							{
+								if (teleportBaseSeenActors.find(seenEntry.first) == teleportBaseSeenActors.end())
+								{
+									branch.Actors.Add(seenEntry.first);
+								}
+							}
+						}
+						else if (firstConnection)
 						{
 							limitedThroughput = tempCollectSettings.GetLimitedThroughput();
 							firstConnection = false;
@@ -479,6 +794,175 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 						else
 						{
 							limitedThroughput += tempCollectSettings.GetLimitedThroughput();
+						}
+					}
+
+					if (isItemTeleportReceiver)
+					{
+						// Union branches that visited at least one common physical actor. A
+						// disjoint emitter remains its own cluster and is simply added.
+						TArray<int32> parents;
+						TMap<AActor*, int32> firstBranchByActor;
+						for (int32 branchIndex = 0; branchIndex < teleportBranches.Num(); ++branchIndex)
+						{
+							parents.Add(branchIndex);
+						}
+
+						const auto findRoot = [&parents](int32 index)
+						{
+							int32 root = index;
+							while (parents[root] != root)
+							{
+								root = parents[root];
+							}
+							while (parents[index] != index)
+							{
+								const int32 next = parents[index];
+								parents[index] = root;
+								index = next;
+							}
+							return root;
+						};
+
+						for (int32 branchIndex = 0; branchIndex < teleportBranches.Num(); ++branchIndex)
+						{
+							for (AActor* actor : teleportBranches[branchIndex].Actors)
+							{
+								if (int32* otherBranch = firstBranchByActor.Find(actor))
+								{
+									const int32 rootA = findRoot(branchIndex);
+									const int32 rootB = findRoot(*otherBranch);
+									if (rootA != rootB)
+									{
+										parents[rootA] = rootB;
+									}
+								}
+								else
+								{
+									firstBranchByActor.Add(actor, branchIndex);
+								}
+							}
+						}
+
+						struct FTeleportBranchCluster
+						{
+							MAP_ITEM_FLOAT Sources;
+							float DownstreamCapacity = 0.0f;
+							TSet<AActor*> CommonActors;
+							TSet<AActor*> AllActors;
+							FVector SinkLocationSum = FVector::ZeroVector;
+							int32 BranchCount = 0;
+						};
+
+						TMap<int32, FTeleportBranchCluster> clusters;
+						for (int32 branchIndex = 0; branchIndex < teleportBranches.Num(); ++branchIndex)
+						{
+							FTeleportBranchResult& branch = teleportBranches[branchIndex];
+							FTeleportBranchCluster& cluster = clusters.FindOrAdd(findRoot(branchIndex));
+							if (cluster.BranchCount == 0)
+							{
+								cluster.CommonActors = branch.Actors;
+							}
+							else
+							{
+								cluster.CommonActors = cluster.CommonActors.Intersect(branch.Actors);
+							}
+							cluster.AllActors.Append(branch.Actors);
+							cluster.DownstreamCapacity += branch.Capacity;
+							cluster.SinkLocationSum += branch.SinkLocation;
+							cluster.BranchCount++;
+
+							for (const auto& injectedEntry : branch.InjectedInput)
+							{
+								float& sourceAmount = cluster.Sources[injectedEntry.first];
+								sourceAmount = FMath::Max(sourceAmount, FMath::Max(0.0f, injectedEntry.second));
+							}
+						}
+
+						limitedThroughput = 0.0f;
+						for (auto& clusterEntry : clusters)
+						{
+							FTeleportBranchCluster& cluster = clusterEntry.Value;
+							float clusterCapacity = cluster.DownstreamCapacity;
+
+							// Select the closest common splitter-like actor and crawl once from
+							// its downstream port. This gives the real shared upstream bottleneck
+							// (including mergers and parallel belts) without duplicating it for
+							// every emitter branch.
+							AFGBuildable* commonDivergence = nullptr;
+							UFGFactoryConnectionComponent* divergenceOutput = nullptr;
+							float closestDistanceSquared = TNumericLimits<float>::Max();
+							const FVector averageSinkLocation = cluster.BranchCount > 0
+								? cluster.SinkLocationSum / static_cast<float>(cluster.BranchCount)
+								: FVector::ZeroVector;
+
+							for (AActor* actor : cluster.CommonActors)
+							{
+								auto candidate = Cast<AFGBuildable>(actor);
+								if (!IsValid(candidate))
+								{
+									continue;
+								}
+
+								std::map<UFGFactoryConnectionComponent*, FComponentFilter> candidateInputs, candidateOutputs;
+								getFactoryConnectionComponents(candidate, candidateInputs, candidateOutputs);
+								if (candidateInputs.empty() || candidateOutputs.size() < 2)
+								{
+									continue;
+								}
+
+								const float distanceSquared = FVector::DistSquared(candidate->GetActorLocation(), averageSinkLocation);
+								if (distanceSquared < closestDistanceSquared)
+								{
+									for (const auto& outputEntry : candidateOutputs)
+									{
+										if (outputEntry.first->IsConnected())
+										{
+											commonDivergence = candidate;
+											divergenceOutput = outputEntry.first;
+											closestDistanceSquared = distanceSquared;
+											break;
+										}
+									}
+								}
+							}
+
+							if (commonDivergence && divergenceOutput && cluster.BranchCount > 1)
+							{
+								CollectSettings upstreamCollectSettings(collectSettings);
+								upstreamCollectSettings.SetConnector(divergenceOutput, true);
+								upstreamCollectSettings.SetInjectedInput(MAP_ITEM_FLOAT(), true);
+								upstreamCollectSettings.SetSeenActors(teleportBaseSeenActors, true);
+								upstreamCollectSettings.SetLimitedThroughput(TNumericLimits<float>::Max(), true);
+								upstreamCollectSettings.SetIndent(collectSettings.GetIndent() + TEXT("        "), true);
+								upstreamCollectSettings.SetLevel(collectSettings.GetLevel() + 1, true);
+								collectInput(commonInfoSubsystem, upstreamCollectSettings);
+
+								const float upstreamCapacity = upstreamCollectSettings.GetLimitedThroughput();
+								if (FMath::IsFinite(upstreamCapacity) && upstreamCapacity < TNumericLimits<float>::Max() / 2.0f)
+								{
+									clusterCapacity = FMath::Min(clusterCapacity, FMath::Max(0.0f, upstreamCapacity));
+								}
+							}
+
+							float clusterInput = 0.0f;
+							for (const auto& sourceEntry : cluster.Sources)
+							{
+								clusterInput += sourceEntry.second;
+							}
+							const float clusterScale = clusterInput > UE_KINDA_SMALL_NUMBER
+								? FMath::Min(1.0f, clusterCapacity / clusterInput)
+								: 1.0f;
+							for (const auto& sourceEntry : cluster.Sources)
+							{
+								collectSettings.GetInjectedInput()[sourceEntry.first] += sourceEntry.second * clusterScale;
+							}
+
+							limitedThroughput += clusterCapacity;
+							for (AActor* actor : cluster.AllActors)
+							{
+								collectSettings.GetSeenActors()[actor];
+							}
 						}
 					}
 
@@ -558,6 +1042,36 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 			auto pipeline = Cast<AFGBuildablePipeline>(owner);
 			auto pipeConnection = Cast<UFGPipeConnectionComponent>(collectSettings.GetConnector());
 
+			// Pumps (and valves derived from the pump class) are directional for the
+			// fluid simulation, but they are always a two-port pass-through for graph
+			// discovery. Cross the opposite port explicitly so an upstream scan never
+			// stops because a Blueprint changed a port's Producer/Consumer metadata.
+			if (auto pipePump = Cast<AFGBuildablePipelinePump>(owner))
+			{
+				UFGPipeConnectionComponent* oppositeConnection = nullptr;
+				for (UFGPipeConnectionComponent* connection : pipePump->GetPipeConnections())
+				{
+					if (IsValid(connection) && IsValid(resolvePipeConnection(connection)) && connection != pipeConnection)
+					{
+						oppositeConnection = connection;
+						break;
+					}
+				}
+
+				if (oppositeConnection)
+				{
+					const float pumpThroughput = pipePump->GetFlowLimit() * 60.0f;
+					if (FMath::IsFinite(pumpThroughput) && pumpThroughput >= 0.0f)
+					{
+						collectSettings.SetLimitedThroughput(FMath::Min(collectSettings.GetLimitedThroughput(), pumpThroughput));
+					}
+
+					collectSettings.GetConnected().Add(pipePump);
+					collectSettings.SetConnector(resolvePipeConnection(oppositeConnection));
+					continue;
+				}
+			}
+
 			AFGBuildable* buildable = nullptr;
 
 			{
@@ -565,13 +1079,28 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 				{
 					buildable = Cast<AFGBuildable>(fluidIntegrant);
 
-					handleFluidIntegrant(
-						fluidIntegrant,
-						collectSettings,
-						anyDirectionComponents,
-						inputComponents,
-						outputComponents
-						);
+					if (commonInfoSubsystem->IsFluidTeleportReceiver(owner))
+					{
+						handleFluidTeleport(
+							commonInfoSubsystem,
+							Cast<AFGBuildableFactory>(owner),
+							collectSettings,
+							anyDirectionComponents,
+							inputComponents,
+							outputComponents,
+							true
+							);
+					}
+					else
+					{
+						handleFluidIntegrant(
+							fluidIntegrant,
+							collectSettings,
+							anyDirectionComponents,
+							inputComponents,
+							outputComponents
+							);
+					}
 				}
 			}
 
@@ -610,7 +1139,7 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 					// Just pass-through
 					collectSettings.GetConnected().Add(buildable);
 
-					collectSettings.SetConnector(firstAnyDirection->GetConnection());
+					collectSettings.SetConnector(resolvePipeConnection(firstAnyDirection));
 
 					EC_LOG_Display_Condition(*collectSettings.GetIndent(), *buildable->GetName(), TEXT(" skipped"));
 
@@ -641,7 +1170,7 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 						lodAttachmentConnector(collectSettings, connection);
 
 						CollectSettings tempCollectSettings(collectSettings);
-						tempCollectSettings.SetConnector(connection->GetConnection(), true);
+						tempCollectSettings.SetConnector(resolvePipeConnection(connection), true);
 						tempCollectSettings.SetLimitedThroughput(collectSettings.GetLimitedThroughput(), true);
 						tempCollectSettings.SetIndent(collectSettings.GetIndent() + TEXT("        "), true);
 						tempCollectSettings.SetLevel(collectSettings.GetLevel() + 1, true);
@@ -691,7 +1220,7 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 						lodAttachmentConnector(collectSettings, connection);
 
 						CollectSettings tempCollectSettings(collectSettings);
-						tempCollectSettings.SetConnector(connection->GetConnection(), true);
+						tempCollectSettings.SetConnector(resolvePipeConnection(connection), true);
 						tempCollectSettings.SetLimitedThroughput(0, true);
 						tempCollectSettings.SetIndent(collectSettings.GetIndent() + TEXT("        "), true);
 						tempCollectSettings.SetLevel(collectSettings.GetLevel() + 1, true);
@@ -760,8 +1289,8 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 
 		if (auto itemProducer = Cast<AFGBuildableFactorySimpleProducer>(owner))
 		{
-			auto itemType = itemProducer->mItemType;
-			auto timeToProduceItem = itemProducer->mTimeToProduceItem;
+			TSubclassOf<UFGItemDescriptor> itemType = EfficiencyCheckerHelpers::GetClassPropertyValue<UFGItemDescriptor>(itemProducer, TEXT("mItemType"));
+			const float timeToProduceItem = FReflectionHelper::GetPropertyValue<FFloatProperty>(itemProducer, TEXT("mTimeToProduceItem"));
 
 			if (timeToProduceItem && itemType)
 			{
@@ -924,7 +1453,7 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 
 				collectSettings.SetConnector(conveyor->GetConnection1()->GetConnection());
 
-				collectSettings.SetLimitedThroughput(FMath::Min(collectSettings.GetLimitedThroughput(), conveyor->GetSpeed() / 2));
+				collectSettings.SetLimitedThroughput(FMath::Min(collectSettings.GetLimitedThroughput(), AEfficiencyCheckerLogic::getConveyorThroughput(conveyor)));
 
 				EC_LOG_Display_Condition(*collectSettings.GetIndent(), *conveyor->GetName(), TEXT(" limited at "), collectSettings.GetLimitedThroughput(), TEXT(" items/minute"));
 
@@ -979,6 +1508,17 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 					buildable = undergroundBelt;
 
 					handleUndergroundBeltsComponents(commonInfoSubsystem, undergroundBelt, collectSettings, inputComponents, outputComponents);
+				}
+			}
+
+			// Symmetric traversal: an emitter logically outputs through all receivers
+			// configured on the same TeleportItem frequency.
+			if (!buildable && commonInfoSubsystem->IsItemTeleportEmitter(owner))
+			{
+				if (auto itemTeleportEmitter = Cast<AFGBuildableFactory>(owner))
+				{
+					buildable = itemTeleportEmitter;
+					handleItemTeleport(commonInfoSubsystem, itemTeleportEmitter, collectSettings, inputComponents, outputComponents, false);
 				}
 			}
 
@@ -1249,6 +1789,35 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 			auto pipeline = Cast<AFGBuildablePipeline>(owner);
 			auto pipeConnection = Cast<UFGPipeConnectionComponent>(collectSettings.GetConnector());
 
+			// Mirror the explicit pump traversal used by collectInput. Required-output
+			// discovery must cross the same two-port device in the opposite direction.
+			if (auto pipePump = Cast<AFGBuildablePipelinePump>(owner))
+			{
+				UFGPipeConnectionComponent* oppositeConnection = nullptr;
+				for (UFGPipeConnectionComponent* connection : pipePump->GetPipeConnections())
+				{
+					if (IsValid(connection) && IsValid(resolvePipeConnection(connection)) && connection != pipeConnection)
+					{
+						oppositeConnection = connection;
+						break;
+					}
+				}
+
+				if (oppositeConnection)
+				{
+					const float pumpThroughput = pipePump->GetFlowLimit() * 60.0f;
+					if (FMath::IsFinite(pumpThroughput) && pumpThroughput >= 0.0f)
+					{
+						collectSettings.SetLimitedThroughput(FMath::Min(collectSettings.GetLimitedThroughput(), pumpThroughput));
+					}
+
+					addAllItemsToActor(collectSettings, pipePump);
+					collectSettings.GetConnected().Add(pipePump);
+					collectSettings.SetConnector(resolvePipeConnection(oppositeConnection));
+					continue;
+				}
+			}
+
 			AFGBuildable* buildable = nullptr;
 
 			{
@@ -1258,13 +1827,28 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 
 					addAllItemsToActor(collectSettings, buildable);
 
-					handleFluidIntegrant(
-						fluidIntegrant,
-						collectSettings,
-						anyDirectionComponents,
-						inputComponents,
-						outputComponents
-						);
+					if (commonInfoSubsystem->IsFluidTeleportEmitter(owner))
+					{
+						handleFluidTeleport(
+							commonInfoSubsystem,
+							Cast<AFGBuildableFactory>(owner),
+							collectSettings,
+							anyDirectionComponents,
+							inputComponents,
+							outputComponents,
+							false
+							);
+					}
+					else
+					{
+						handleFluidIntegrant(
+							fluidIntegrant,
+							collectSettings,
+							anyDirectionComponents,
+							inputComponents,
+							outputComponents
+							);
+					}
 				}
 			}
 
@@ -1305,7 +1889,7 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 					// Just pass-through
 					collectSettings.GetConnected().Add(buildable);
 
-					collectSettings.SetConnector(firstAnyDirection->GetConnection());
+					collectSettings.SetConnector(resolvePipeConnection(firstAnyDirection));
 
 					EC_LOG_Display_Condition(*collectSettings.GetIndent(), *buildable->GetName(), TEXT(" skipped"));
 
@@ -1336,7 +1920,7 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 						lodAttachmentConnector(collectSettings, connection);
 
 						CollectSettings tempCollectSettings(collectSettings);
-						tempCollectSettings.SetConnector(connection->GetConnection(), true);
+						tempCollectSettings.SetConnector(resolvePipeConnection(connection), true);
 						tempCollectSettings.SetLimitedThroughput(collectSettings.GetLimitedThroughput(), true);
 						tempCollectSettings.SetIndent(collectSettings.GetIndent() + TEXT("        "), true);
 						tempCollectSettings.SetLevel(collectSettings.GetLevel() + 1, true);
@@ -1386,7 +1970,7 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 						lodAttachmentConnector(collectSettings, connection);
 
 						CollectSettings tempCollectSettings(collectSettings);
-						tempCollectSettings.SetConnector(connection->GetConnection(), true);
+						tempCollectSettings.SetConnector(resolvePipeConnection(connection), true);
 						tempCollectSettings.SetLimitedThroughput(0, true);
 						tempCollectSettings.SetIndent(collectSettings.GetIndent() + TEXT("        "), true);
 						tempCollectSettings.SetLevel(collectSettings.GetLevel() + 1, true);
@@ -1804,7 +2388,12 @@ void AEfficiencyCheckerLogic2::handlePortal(AFGBuildablePortal* portal, CollectS
 	if ((portal->HasPower() || Has_EMachineStatusIncludeType(collectSettings.GetMachineStatusIncludeType(), EMachineStatusIncludeType::MSIT_Unpowered)) &&
 		(!portal->IsProductionPaused() || Has_EMachineStatusIncludeType(collectSettings.GetMachineStatusIncludeType(), EMachineStatusIncludeType::MSIT_Paused)))
 	{
-		auto portalFuel = portal->mFuelItemClass;
+		TSubclassOf<UFGItemDescriptor> portalFuel = EfficiencyCheckerHelpers::GetClassPropertyValue<UFGItemDescriptor>(portal, TEXT("mFuelItemClass"));
+		const float ProductionCycleTime = portal->GetProductionCycleTime();
+		if (!portalFuel || ProductionCycleTime <= 0.0f)
+		{
+			return;
+		}
 
 		if (IS_EC_LOG_LEVEL(ELogVerbosity::Log))
 		{
@@ -1814,10 +2403,10 @@ void AEfficiencyCheckerLogic2::handlePortal(AFGBuildablePortal* portal, CollectS
 				TEXT("Fuel item = "),
 				*UFGItemDescriptor::GetItemName(portalFuel).ToString()
 				);
-			EC_LOG_Display(*collectSettings.GetIndent(), TEXT("Fuel cycle = "), portal->GetProductionCycleTime());
+			EC_LOG_Display(*collectSettings.GetIndent(), TEXT("Fuel cycle = "), ProductionCycleTime);
 		}
 
-		collectSettings.GetRequiredOutput()[portalFuel] += 60 / portal->GetProductionCycleTime();
+		collectSettings.GetRequiredOutput()[portalFuel] += 60 / ProductionCycleTime;
 
 		collectSettings.GetSeenActors()[portal].Add(portalFuel);
 	}
@@ -2038,19 +2627,35 @@ void AEfficiencyCheckerLogic2::getPipeConnectionComponents
 	const std::function<bool (class UFGPipeConnectionComponent*)>& filter
 )
 {
+	if (!IsValid(buildable))
+	{
+		return;
+	}
+
 	TArray<UFGPipeConnectionComponent*> tempComponents;
 	buildable->GetComponents(tempComponents);
 
 	for (auto component : tempComponents.FilterByPredicate(
 		     [&filter](UFGPipeConnectionComponent* connection)
 		     {
-			     return connection->IsConnected() && filter(connection);
+			     return IsValid(resolvePipeConnection(connection)) && filter(connection);
 		     }
 		     )
 		)
 	{
+		// A neighbouring pump/valve must always be reachable from the pipe on
+		// either side. Its native Producer/Consumer metadata describes simulated
+		// flow direction, but must not prevent the checker from entering the actor
+		// and crossing to its opposite port during graph discovery.
+		UFGPipeConnectionComponent* connectedComponent = resolvePipeConnection(component);
+		if (IsValid(connectedComponent) && Cast<AFGBuildablePipelinePump>(connectedComponent->GetOwner()))
+		{
+			anyDirectionComponents.Add(component);
+			continue;
+		}
+
 		auto connectionType = component->GetPipeConnectionType();
-		auto otherConnectionType = getConnectedPipeConnectionType(component);
+		auto otherConnectionType = connectedComponent->GetPipeConnectionType();
 
 		if (connectionType == EPipeConnectionType::PCT_ANY && otherConnectionType == EPipeConnectionType::PCT_ANY)
 		{
@@ -2231,9 +2836,14 @@ void AEfficiencyCheckerLogic2::handleTrainPlatformCargoBelt
 	auto trackId = trainPlatformCargo->GetTrackGraphID();
 
 	auto railroadSubsystem = AFGRailroadSubsystem::Get(trainPlatformCargo->GetWorld());
+	if (!IsValid(railroadSubsystem))
+	{
+		collectSettings.SetOverflow(true);
+		return;
+	}
 
 	// Determine offsets from all the connected stations
-	TSet<int> stationOffsets;
+	TSet<int32> stationOffsets;
 	TSet<AFGBuildableRailroadStation*> destinationStations;
 
 	UMarcioCommonLibsUtils::getTrainPlatformIndexes(trainPlatformCargo, stationOffsets, destinationStations);
@@ -2411,9 +3021,14 @@ void AEfficiencyCheckerLogic2::handleTrainPlatformCargoPipe
 	auto trackId = trainPlatformCargo->GetTrackGraphID();
 
 	auto railroadSubsystem = AFGRailroadSubsystem::Get(trainPlatformCargo->GetWorld());
+	if (!IsValid(railroadSubsystem))
+	{
+		collectSettings.SetOverflow(true);
+		return;
+	}
 
 	// Determine offsets from all the connected stations
-	TSet<int> stationOffsets;
+	TSet<int32> stationOffsets;
 	TSet<AFGBuildableRailroadStation*> destinationStations;
 
 	UMarcioCommonLibsUtils::getTrainPlatformIndexes(trainPlatformCargo, stationOffsets, destinationStations);
@@ -2651,6 +3266,219 @@ void AEfficiencyCheckerLogic2::handleStorageTeleporter
 		collectSettings.GetConnected().Add(testTeleporter);
 
 		getFactoryConnectionComponents(testTeleporter, inputComponents, outputComponents);
+	}
+}
+
+void AEfficiencyCheckerLogic2::handleItemTeleport
+(
+	ACommonInfoSubsystem* commonInfoSubsystem,
+	AFGBuildableFactory* itemTeleportNode,
+	CollectSettings& collectSettings,
+	std::map<UFGFactoryConnectionComponent*, FComponentFilter>& inputComponents,
+	std::map<UFGFactoryConnectionComponent*, FComponentFilter>& outputComponents,
+	bool collectForInput
+)
+{
+	int64 currentFrequency = 0;
+	if (!commonInfoSubsystem->TryGetItemTeleportFrequency(itemTeleportNode, currentFrequency))
+	{
+		EC_LOG_Error_Condition(
+			*collectSettings.GetIndent(),
+			*itemTeleportNode->GetName(),
+			TEXT(" has no readable TeleportItem frequency")
+			);
+		return;
+	}
+
+	EC_LOG_Display_Condition(
+		*collectSettings.GetIndent(),
+		TEXT("Collecting TeleportItem frequency "),
+		currentFrequency
+		);
+
+	// Keep only the physical side through which the traversal entered this node.
+	// The opposite side is supplied by its remote peers below.
+	std::map<UFGFactoryConnectionComponent*, FComponentFilter> localInputs, localOutputs;
+	getFactoryConnectionComponents(itemTeleportNode, localInputs, localOutputs);
+	if (collectForInput)
+	{
+		outputComponents.insert(localOutputs.begin(), localOutputs.end());
+	}
+	else
+	{
+		inputComponents.insert(localInputs.begin(), localInputs.end());
+	}
+
+	TArray<TWeakObjectPtr<AFGBuildableFactory>> remoteNodes;
+	{
+		FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
+		const auto& registeredNodes = collectForInput
+			? commonInfoSubsystem->allItemTeleportEmitters
+			: commonInfoSubsystem->allItemTeleportReceivers;
+		remoteNodes.Reserve(registeredNodes.Num());
+		for (AFGBuildableFactory* registeredNode : registeredNodes)
+		{
+			remoteNodes.Add(registeredNode);
+		}
+	}
+
+	for (const TWeakObjectPtr<AFGBuildableFactory>& remoteNodePtr : remoteNodes)
+	{
+		AFGBuildableFactory* remoteNode = remoteNodePtr.Get();
+		if (collectSettings.GetTimeout() < time(NULL))
+		{
+			EC_LOG_Error_Condition(FUNCTIONSTR TEXT(": timeout while iterating TeleportItem nodes!"));
+			collectSettings.SetOverflow(true);
+			return;
+		}
+
+		int64 remoteFrequency = 0;
+		if (!IsValid(remoteNode) ||
+			!commonInfoSubsystem->TryGetItemTeleportFrequency(remoteNode, remoteFrequency) ||
+			remoteFrequency != currentFrequency)
+		{
+			continue;
+		}
+
+		std::map<UFGFactoryConnectionComponent*, FComponentFilter> remoteInputs, remoteOutputs;
+		getFactoryConnectionComponents(remoteNode, remoteInputs, remoteOutputs);
+
+		if (collectForInput)
+		{
+			// All matching emitters are independent upstream branches. The existing
+			// branch combiner sums their real producer rates item by item.
+			inputComponents.insert(remoteInputs.begin(), remoteInputs.end());
+			collectSettings.GetSeenActors()[remoteNode];
+		}
+		else
+		{
+			outputComponents.insert(remoteOutputs.begin(), remoteOutputs.end());
+			addAllItemsToActor(collectSettings, remoteNode);
+		}
+
+		collectSettings.GetConnected().Add(remoteNode);
+	}
+}
+
+void AEfficiencyCheckerLogic2::handleFluidTeleport
+(
+	ACommonInfoSubsystem* commonInfoSubsystem,
+	AFGBuildableFactory* fluidTeleportNode,
+	CollectSettings& collectSettings,
+	TSet<UFGPipeConnectionComponent*>& anyDirectionComponents,
+	TSet<UFGPipeConnectionComponent*>& inputComponents,
+	TSet<UFGPipeConnectionComponent*>& outputComponents,
+	bool collectForInput
+)
+{
+	if (!IsValid(commonInfoSubsystem) || !IsValid(fluidTeleportNode))
+	{
+		return;
+	}
+
+	int64 currentFrequency = 0;
+	if (!commonInfoSubsystem->TryGetFluidTeleportFrequency(fluidTeleportNode, currentFrequency))
+	{
+		EC_LOG_Error_Condition(
+			*collectSettings.GetIndent(),
+			*fluidTeleportNode->GetName(),
+			TEXT(" has no readable TeleportItem fluid frequency")
+			);
+		return;
+	}
+
+	EC_LOG_Display_Condition(
+		*collectSettings.GetIndent(),
+		TEXT("Collecting TeleportItem fluid frequency "),
+		currentFrequency
+		);
+
+	// Preserve only the physical side of the local endpoint. The virtual
+	// opposite side is rebuilt from every endpoint sharing this frequency.
+	TSet<UFGPipeConnectionComponent*> localAny, localInputs, localOutputs;
+	getPipeConnectionComponents(
+		fluidTeleportNode,
+		localAny,
+		localInputs,
+		localOutputs,
+		[&collectSettings](UFGPipeConnectionComponent* connection)
+		{
+			return IsValid(connection) && IsValid(resolvePipeConnection(connection)) &&
+				(collectSettings.GetSeenActors().size() == 1 ||
+				 connection != collectSettings.GetConnector());
+		}
+		);
+
+	if (collectForInput)
+	{
+		// A receiver is a producer for its local pipe network.
+		outputComponents.Append(localOutputs);
+		anyDirectionComponents.Append(localAny);
+	}
+	else
+	{
+		// A transmitter is a consumer for its local pipe network.
+		inputComponents.Append(localInputs);
+		anyDirectionComponents.Append(localAny);
+	}
+
+	TArray<TWeakObjectPtr<AFGBuildableFactory>> remoteNodes;
+	{
+		FScopeLock ScopeLock(&ACommonInfoSubsystem::mclCritical);
+		const auto& registeredNodes = collectForInput
+			? commonInfoSubsystem->allFluidTeleportEmitters
+			: commonInfoSubsystem->allFluidTeleportReceivers;
+		remoteNodes.Reserve(registeredNodes.Num());
+		for (AFGBuildableFactory* registeredNode : registeredNodes)
+		{
+			remoteNodes.Add(registeredNode);
+		}
+	}
+
+	for (const TWeakObjectPtr<AFGBuildableFactory>& remoteNodePtr : remoteNodes)
+	{
+		AFGBuildableFactory* remoteNode = remoteNodePtr.Get();
+		if (collectSettings.GetTimeout() < time(NULL))
+		{
+			EC_LOG_Error_Condition(FUNCTIONSTR TEXT(": timeout while iterating TeleportItem fluid nodes!"));
+			collectSettings.SetOverflow(true);
+			return;
+		}
+
+		int64 remoteFrequency = 0;
+		if (!IsValid(remoteNode) ||
+			!commonInfoSubsystem->TryGetFluidTeleportFrequency(remoteNode, remoteFrequency) ||
+			remoteFrequency != currentFrequency)
+		{
+			continue;
+		}
+
+		TSet<UFGPipeConnectionComponent*> remoteAny, remoteInputs, remoteOutputs;
+		getPipeConnectionComponents(
+			remoteNode,
+			remoteAny,
+			remoteInputs,
+			remoteOutputs,
+			[](UFGPipeConnectionComponent* connection)
+			{
+				return IsValid(connection) && IsValid(resolvePipeConnection(connection));
+			}
+			);
+
+		anyDirectionComponents.Append(remoteAny);
+		if (collectForInput)
+		{
+			// Matching transmitters are independent upstream branches.
+			inputComponents.Append(remoteInputs);
+			collectSettings.GetSeenActors()[remoteNode];
+		}
+		else
+		{
+			// Matching receivers are independent downstream branches.
+			outputComponents.Append(remoteOutputs);
+			addAllItemsToActor(collectSettings, remoteNode);
+		}
+		collectSettings.GetConnected().Add(remoteNode);
 	}
 }
 
@@ -2981,61 +3809,59 @@ void AEfficiencyCheckerLogic2::handleFluidIntegrant
 	TSet<class UFGPipeConnectionComponent*>& outputComponents
 )
 {
-	auto pipePump = Cast<AFGBuildablePipelinePump>(fluidIntegrant);
+	auto fluidBuildable = Cast<AFGBuildable>(fluidIntegrant);
+	if (!IsValid(fluidBuildable))
+	{
+		return;
+	}
 
-	getPipeConnectionComponents(
-		Cast<AFGBuildable>(fluidIntegrant),
-		anyDirectionComponents,
-		inputComponents,
-		outputComponents,
-		[&collectSettings, pipePump](UFGPipeConnectionComponent* connection)
+	auto pipePump = Cast<AFGBuildablePipelinePump>(fluidBuildable);
+	const auto shouldCollectConnection = [&collectSettings](UFGPipeConnectionComponent* connection)
+	{
+		return IsValid(connection) && IsValid(resolvePipeConnection(connection)) &&
+			(collectSettings.GetSeenActors().size() == 1 || connection != collectSettings.GetConnector());
+	};
+
+	if (pipePump)
+	{
+		// Pumps and valves are native two-port fluid integrants, but their
+		// producer/consumer component types can vary with orientation and game
+		// version. Treat them as a transparent two-port link for graph traversal.
+		for (UFGPipeConnectionComponent* connection : fluidIntegrant->GetPipeConnections())
 		{
-			return collectSettings.GetSeenActors().size() == 1 || connection != collectSettings.GetConnector();
+			if (shouldCollectConnection(connection))
+			{
+				anyDirectionComponents.Add(connection);
+			}
 		}
-		);
+	}
+	else
+	{
+		getPipeConnectionComponents(
+			fluidBuildable,
+			anyDirectionComponents,
+			inputComponents,
+			outputComponents,
+			shouldCollectConnection
+			);
+	}
 
-	if (auto pipeline = Cast<AFGBuildablePipeline>(fluidIntegrant))
+	if (auto pipeline = Cast<AFGBuildablePipeline>(fluidBuildable))
 	{
 		collectSettings.SetLimitedThroughput(FMath::Min(collectSettings.GetLimitedThroughput(), getPipeSpeed(pipeline)));
 	}
 
-	if (pipePump && anyDirectionComponents.IsEmpty() && (inputComponents.Num() == 1 || outputComponents.Num() == 1))
+	if (pipePump)
 	{
-		if (pipePump->GetUserFlowLimit() == 0)
+		// GetFlowLimit already resolves the user's valve setting (-1 means fully
+		// open) against the pump's native/default limit. This also avoids null
+		// neighbour casts and division by a temporarily zero default limit.
+		const float pumpThroughput = pipePump->GetFlowLimit() * 60.0f;
+		if (FMath::IsFinite(pumpThroughput) && pumpThroughput >= 0.0f)
 		{
-			// Flow is blocked
-			return;
-		}
-		else if (pipePump->GetUserFlowLimit() > 0)
-		{
-			auto pipe1 = !inputComponents.IsEmpty()
-				             ? getPipeSpeed(Cast<AFGBuildablePipeline>(getFirstItem(inputComponents)->GetPipeConnection()->GetOwner()))
-				             : FLT_MAX;
-			auto pipe2 = !outputComponents.IsEmpty()
-				             ? getPipeSpeed(Cast<AFGBuildablePipeline>(getFirstItem(outputComponents)->GetPipeConnection()->GetOwner()))
-				             : FLT_MAX;
-
 			collectSettings.SetLimitedThroughput(
-				FMath::Min(
-					collectSettings.GetLimitedThroughput(),
-					UFGBlueprintFunctionLibrary::RoundFloatWithPrecision(
-						FMath::Min(
-							pipe1,
-							pipe2
-							) * pipePump->GetUserFlowLimit() / pipePump->GetDefaultFlowLimit(),
-						4
-						)
-					)
-				);
-		}
-		else
-		{
-			// No user flow limitation. Use max flow limit for the pump/valve
-			collectSettings.SetLimitedThroughput(
-				FMath::Min(
-					collectSettings.GetLimitedThroughput(),
-					pipePump->GetDefaultFlowLimit() * 60
-					)
+				FMath::Min(collectSettings.GetLimitedThroughput(),
+					UFGBlueprintFunctionLibrary::RoundFloatWithPrecision(pumpThroughput, 4))
 				);
 		}
 	}
@@ -3051,6 +3877,17 @@ void AEfficiencyCheckerLogic2::handleDroneStation
 	bool collectForInput
 )
 {
+	if (!IsValid(droneStation))
+	{
+		return;
+	}
+
+	AFGDroneStationInfo* DroneInfo = droneStation->GetInfo();
+	if (!IsValid(DroneInfo))
+	{
+		return;
+	}
+
 	std::map<UFGFactoryConnectionComponent*, FComponentFilter> tempInputComponents;
 	std::map<UFGFactoryConnectionComponent*, FComponentFilter> tempOutputComponents;
 
@@ -3059,10 +3896,10 @@ void AEfficiencyCheckerLogic2::handleDroneStation
 	if (!collectForInput && collectSettings.GetConnector() == getComponentByIndex(tempInputComponents, 0))
 	{
 		// It is the fuel component
-		auto activeFuelInfo = droneStation->GetInfo()->GetActiveFuelInfo();
+		auto activeFuelInfo = DroneInfo->GetActiveFuelInfo();
 
 		// Find a valid fuel type
-		auto droneFuelInfo = droneStation->GetInfo()->GetDroneFuelInformation().FindByPredicate(
+		auto droneFuelInfo = DroneInfo->GetDroneFuelInformation().FindByPredicate(
 			[&collectSettings](const auto& fuelType)
 			{
 				return collectSettings.GetInjectedInput().find(fuelType.FuelItemDescriptor) != collectSettings.GetInjectedInput().end();
@@ -3089,14 +3926,14 @@ void AEfficiencyCheckerLogic2::handleDroneStation
 	{
 		TArray<AFGDroneStationInfo*> connectedStations;
 
-		auto pairedStation = droneStation->GetInfo()->GetPairedStation();
+		auto pairedStation = DroneInfo->GetPairedStation();
 		if (pairedStation)
 		{
 			connectedStations.Add(pairedStation);
 		}
 		else
 		{
-			connectedStations = droneStation->GetInfo()->GetConnectedStations();
+			connectedStations = DroneInfo->GetConnectedStations();
 		}
 
 		float limitedThroughput = 0;
@@ -3105,7 +3942,7 @@ void AEfficiencyCheckerLogic2::handleDroneStation
 		{
 			if (pairedStation)
 			{
-				limitedThroughput = droneStation->GetInfo()->GetAverageIncomingItemRate();
+				limitedThroughput = DroneInfo->GetAverageIncomingItemRate();
 			}
 
 			for (const auto& it : tempOutputComponents)
@@ -3119,7 +3956,7 @@ void AEfficiencyCheckerLogic2::handleDroneStation
 		{
 			if (pairedStation)
 			{
-				limitedThroughput = droneStation->GetInfo()->GetAverageOutgoingItemRate();
+				limitedThroughput = DroneInfo->GetAverageOutgoingItemRate();
 			}
 
 			auto input = getComponentByIndex(tempInputComponents, 1);
@@ -3204,5 +4041,5 @@ void AEfficiencyCheckerLogic2::addAllItemsToActor
 
 
 #ifndef OPTIMIZE
-#pragma optimize("", on)
+UE_ENABLE_OPTIMIZATION_SHIP
 #endif
