@@ -3,6 +3,7 @@
 #include "CoreMinimal.h"
 #include "Engine/NetSerialization.h"
 #include "GameFramework/Info.h"
+#include "Logic/MachineStatusIncludeType.h"
 #include "Net/Serialization/FastArraySerializer.h"
 #include "Resources/FGItemDescriptor.h"
 #include "TeleportEfficiencyReplicator.generated.h"
@@ -39,6 +40,15 @@ struct FTeleportEfficiencySnapshot : public FFastArraySerializerItem
 
 	UPROPERTY()
 	bool Overflow = false;
+
+	/** Shared calculation filters selected from any popup on this frequency. */
+	UPROPERTY()
+	int32 MachineStatusIncludeType =
+		TO_EMachineStatusIncludeType(EMachineStatusIncludeType::MSIT_All);
+
+	/** Increments for explicit UI refreshes even when the numerical result is unchanged. */
+	UPROPERTY()
+	uint32 CalculationRevision = 0;
 };
 
 USTRUCT()
@@ -78,6 +88,10 @@ public:
 		int64 Frequency) const;
 
 	void UpsertSnapshot(const FTeleportEfficiencySnapshot& Snapshot);
+	bool SetMachineStatusIncludeType(
+		ETeleportEfficiencyDomain Domain,
+		int64 Frequency,
+		int32 MachineStatusIncludeType);
 	void RemoveSnapshotsNotIn(const TSet<uint64>& LiveKeys);
 	void ClearSnapshots();
 
@@ -86,4 +100,3 @@ public:
 	UPROPERTY(Replicated)
 	FTeleportEfficiencySnapshotArray Snapshots;
 };
-

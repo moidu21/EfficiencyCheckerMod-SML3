@@ -17,6 +17,7 @@ CollectSettings::CollectSettings(CollectSettings& baseCollectSettings)
 
 	customInjectedInputPtr = &baseCollectSettings.GetCustomInjectedInput();
 	injectedInputPtr = &baseCollectSettings.GetInjectedInput();
+	producerRatesPtr = &baseCollectSettings.GetProducerRates();
 	limitedThroughputPtr = &baseCollectSettings.GetLimitedThroughput();
 	customRequiredOutputPtr = &baseCollectSettings.GetCustomRequiredOutput();
 	requiredOutputPtr = &baseCollectSettings.GetRequiredOutput();

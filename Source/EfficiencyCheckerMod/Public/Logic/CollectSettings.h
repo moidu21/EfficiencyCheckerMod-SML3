@@ -42,6 +42,7 @@ public:
 
 #define MAP_ITEM_FLOAT std::map<TSubclassOf<class UFGItemDescriptor>, float>
 #define MAP_ACTOR_ITEM std::map<AActor*, TSet<TSubclassOf<class UFGItemDescriptor>>>
+#define MAP_ACTOR_ITEM_FLOAT std::map<AActor*, MAP_ITEM_FLOAT>
 
 	GET_SET_WRAPPER_SIMPLE(EResourceForm, ResourceForm, resourceForm, EResourceForm::RF_INVALID)
 	GET_SET_WRAPPER(class UFGConnectionComponent*, class UFGConnectionComponent* const, class UFGConnectionComponent**, Connector, connector, nullptr)
@@ -61,6 +62,9 @@ public:
 	}
 
 	GET_SET_WRAPPER(MAP_ITEM_FLOAT, const MAP_ITEM_FLOAT&, MAP_ITEM_FLOAT*, InjectedInput, injectedInput, MAP_ITEM_FLOAT())
+	// Nominal rates keyed by the physical producer. Unlike InjectedInput, these
+	// values retain producer identity while branches are split and reconverged.
+	GET_SET_WRAPPER(MAP_ACTOR_ITEM_FLOAT, const MAP_ACTOR_ITEM_FLOAT&, MAP_ACTOR_ITEM_FLOAT*, ProducerRates, producerRates, MAP_ACTOR_ITEM_FLOAT())
 	GET_SET_WRAPPER_SIMPLE(float, LimitedThroughput, limitedThroughput, 0)
 	GET_SET_WRAPPER_SIMPLE(bool, CustomRequiredOutput, customRequiredOutput, false)
 

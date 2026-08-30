@@ -19,7 +19,9 @@ AECMTeleportEfficiencyPanelActor::AECMTeleportEfficiencyPanelActor()
 	PanelComponent = CreateDefaultSubobject<UWidgetComponent>(TEXT("EfficiencyPanel"));
 	PanelComponent->SetupAttachment(SceneRoot);
 	PanelComponent->SetWidgetSpace(EWidgetSpace::World);
-	PanelComponent->SetDrawSize(FVector2D(500.0f, 118.0f));
+	// Teleport endpoints intentionally display only input and output. Keep the
+	// same row height as the regular checker while omitting its middle row.
+	PanelComponent->SetDrawSize(FVector2D(500.0f, 78.0f));
 	PanelComponent->SetPivot(FVector2D(0.5f, 0.5f));
 	PanelComponent->SetTwoSided(false);
 	PanelComponent->ComponentTags.AddUnique(TEXT("ECM.TeleportEfficiencyPanel"));

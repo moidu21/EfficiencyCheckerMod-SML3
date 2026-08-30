@@ -14,6 +14,7 @@
 #include "Buildables/FGBuildableSplitterSmart.h"
 #include "Components/WidgetComponent.h"
 #include "EfficiencyCheckerRCO.h"
+#include "FGBuildableSubsystem.h"
 #include "FGFactoryConnectionComponent.h"
 #include "FGPipeConnectionComponent.h"
 #include "FGPipeSubsystem.h"
@@ -103,6 +104,12 @@ namespace
 // Sets default values
 AEfficiencyCheckerBuilding::AEfficiencyCheckerBuilding()
 {
+	// Checker state is display data. Lower its discovery priority so a joining
+	// client's pawn and nearby gameplay-critical actors are replicated first.
+	NetPriority = 0.5f;
+	SetNetUpdateFrequency(2.0f);
+	SetMinNetUpdateFrequency(0.5f);
+
 	PrimaryActorTick.bCanEverTick = true;
 	PrimaryActorTick.bAllowTickOnDedicatedServer = true;
 	PrimaryActorTick.bStartWithTickEnabled = false;
@@ -137,6 +144,10 @@ void AEfficiencyCheckerBuilding::BeginPlay()
 	TInlineComponentArray<UWidgetComponent*> widgets(this, true);
 	for (auto widget : widgets)
 	{
+		// A checker panel outside visual range must not keep a Blueprint widget
+		// ticking on the joining client.
+		widget->SetTickWhenOffscreen(false);
+		widget->SetCullDistance(15000.0f);
 		widget->SetVisibility(true);
 	}
 
@@ -808,7 +819,11 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 	}
 	else if (resourceForm == EResourceForm::RF_SOLID)
 	{
-		auto anchorPoint = GetActorLocation() + FVector(0, 0, 100);
+		// The checker is placed one metre away from the monitored conveyor along
+		// its local normal. World +Z only points back to a horizontal belt; on a
+		// vertical lift it points along the lift and makes reacquisition fail.
+		const FVector anchorPoint =
+			GetActorLocation() + GetActorRotation().RotateVector(FVector(0, 0, 100));
 
 		EC_LOG_Display_Condition(
 			*getTagName(),
@@ -841,6 +856,64 @@ void AEfficiencyCheckerBuilding::GetConnectedProduction
 		if (IsValid(conveyorToMonitor))
 		{
 			SetCurrentConveyor(conveyorToMonitor.Get());
+		}
+
+		// Attaching a splitter or merger to a belt/lift can replace the original
+		// conveyor with new segments. The saved reference then becomes invalid.
+		// Use the buildable spatial index before collision traces: conveyor lifts
+		// intentionally have no primitive collision, so a trace alone cannot find
+		// a replacement lift, especially when the attachment is on its height.
+		if (!currentConveyor)
+		{
+			if (const AFGBuildableSubsystem* buildableSubsystem = AFGBuildableSubsystem::Get(GetWorld()))
+			{
+				constexpr float ConveyorSearchExtent = 300.0f;
+				constexpr float ConveyorSnapTolerance = 250.0f;
+				TArray<AFGBuildable*> nearbyBuildables;
+				buildableSubsystem->GetCollidingBuildablesInBoundingBox(
+					nearbyBuildables,
+					FBox::BuildAABB(anchorPoint, FVector(ConveyorSearchExtent))
+					);
+
+				AFGBuildableConveyorBase* nearestConveyor = nullptr;
+				float nearestDistanceSquared = FMath::Square(ConveyorSnapTolerance);
+
+				for (AFGBuildable* nearbyBuildable : nearbyBuildables)
+				{
+					AFGBuildableConveyorBase* candidate = Cast<AFGBuildableConveyorBase>(nearbyBuildable);
+					if (!IsValid(candidate))
+					{
+						continue;
+					}
+
+					FVector candidateLocation;
+					FVector candidateDirection;
+					const float candidateOffset = candidate->FindOffsetClosestToLocation(anchorPoint);
+					candidate->GetLocationAndDirectionAtOffset(
+						candidateOffset,
+						candidateLocation,
+						candidateDirection
+						);
+
+					const float distanceSquared = FVector::DistSquared(candidateLocation, anchorPoint);
+					if (distanceSquared <= nearestDistanceSquared)
+					{
+						nearestDistanceSquared = distanceSquared;
+						nearestConveyor = candidate;
+						currenNearestCoord = candidateLocation;
+					}
+				}
+
+				if (nearestConveyor)
+				{
+					SetCurrentConveyor(nearestConveyor);
+					EC_LOG_Display_Condition(
+						*getTagName(),
+						TEXT("Reacquired conveyor/lift from buildable spatial index: "),
+						*nearestConveyor->GetName()
+						);
+				}
+			}
 		}
 
 		// TArray<AActor*> allBelts;

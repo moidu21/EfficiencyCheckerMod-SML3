@@ -2,6 +2,7 @@
 
 #include "CoreMinimal.h"
 #include "UI/FGInteractWidget.h"
+#include "Logic/MachineStatusIncludeType.h"
 #include "Logic/ProductionDetail.h"
 
 #include "EfficiencyCheckerInteractWidget.generated.h"
@@ -45,9 +46,20 @@ private:
 	UFUNCTION()
 	void HandleTeleportUpdate();
 
+	UFUNCTION()
+	void HandleTeleportIncludeUnpoweredChanged(bool IsChecked);
+
+	UFUNCTION()
+	void HandleTeleportIncludePausedChanged(bool IsChecked);
+
 	void InitializeNativeControls(class AEfficiencyCheckerBuilding* checker);
 	void InitializeTeleportEndpoint(UObject* Endpoint);
-	void RequestTeleportRecalculation();
+	bool InitializeTeleportControls();
+	void RequestTeleportRecalculation(bool ResetInput, bool ResetOutput);
+	void ApplyTeleportMachineStatusOption(
+		EMachineStatusIncludeType Option,
+		bool IsChecked);
+	void BeginTeleportPendingState(bool ResetInput, bool ResetOutput);
 	void RefreshTeleportSnapshot();
 	void InvokeBlueprintUpdate(
 		float injectedInput,
@@ -63,4 +75,13 @@ private:
 	TWeakObjectPtr<AEfficiencyCheckerBuilding> boundChecker_;
 	TWeakObjectPtr<UObject> teleportEndpoint_;
 	FTimerHandle teleportRefreshTimer_;
+	bool teleportControlsInitialized_ = false;
+	bool teleportUpdatingControls_ = false;
+	bool teleportInputPending_ = false;
+	bool teleportOutputPending_ = false;
+	bool teleportMachineStatusPending_ = false;
+	int32 teleportDisplayedMachineStatusIncludeType_ =
+		TO_EMachineStatusIncludeType(EMachineStatusIncludeType::MSIT_All);
+	uint32 teleportPendingRevision_ = 0;
+	double teleportPendingDeadlineSeconds_ = 0.0;
 };

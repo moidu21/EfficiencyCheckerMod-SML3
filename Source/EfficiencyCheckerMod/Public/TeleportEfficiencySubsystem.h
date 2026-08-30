@@ -7,6 +7,7 @@
 
 class ACommonInfoSubsystem;
 class AFGBuildableFactory;
+class UFGSchematic;
 class UWidgetComponent;
 
 USTRUCT()
@@ -50,6 +51,9 @@ public:
 	/** Places an endpoint's frequency at the head of the existing batched scheduler. */
 	bool RequestEndpointRecalculation(const UObject* Endpoint);
 
+	/** Applies the shared unpowered/paused filters to the endpoint's frequency. */
+	bool SetEndpointMachineStatusIncludeType(const UObject* Endpoint, int32 IncludeType);
+
 private:
 	struct FFrequencyWork
 	{
@@ -61,7 +65,12 @@ private:
 	void ResolveReplicator();
 	void RefreshRegistry();
 	void ProcessOneFrequency();
-	FTeleportEfficiencySnapshot CalculateFrequency(const FFrequencyWork& Work) const;
+	/** Returns false while a fluid pipe topology is being rebuilt and the previous snapshot must be kept. */
+	bool CalculateFrequency(
+		const FFrequencyWork& Work,
+		FTeleportEfficiencySnapshot& OutSnapshot) const;
+	bool ResolveEndpointWork(const UObject* Endpoint, FFrequencyWork& OutWork) const;
+	bool PromoteFrequencyWork(const FFrequencyWork& Requested);
 	void RefreshPanelsBatch();
 	void EnsurePanels(FECMTeleportPanelBinding& Binding);
 	void DestroyAllPanels();
@@ -73,9 +82,23 @@ private:
 	UPROPERTY(Transient)
 	TArray<FECMTeleportPanelBinding> PanelBindings;
 
+	/**
+	 * Per-world strong references. Static raw class references can outlive a
+	 * client world during reconnect and become stale after garbage collection.
+	 */
+	UPROPERTY(Transient)
+	TSubclassOf<UFGSchematic> MainCheckerSchematic;
+
+	UPROPERTY(Transient)
+	TSubclassOf<UFGSchematic> HandToolCheckerSchematic;
+
 	TArray<FFrequencyWork> FrequencyWork;
+	TMap<uint64, uint32> RequestedRevisions;
 	int32 FrequencyWorkIndex = 0;
 	int32 PanelRefreshIndex = 0;
 	double NextRegistryRefreshSeconds = 0.0;
+	double NextUnlockRefreshSeconds = 0.0;
+	double PanelActivationSeconds = -1.0;
+	bool CachedCheckerFeatureUnlocked = false;
 	bool WasUnlocked = false;
 };

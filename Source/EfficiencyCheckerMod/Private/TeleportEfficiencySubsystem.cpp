@@ -12,6 +12,7 @@
 #include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
+#include "GameFramework/PlayerController.h"
 #include "FGFactoryConnectionComponent.h"
 #include "FGLadderComponent.h"
 #include "FGPipeConnectionComponent.h"
@@ -33,16 +34,30 @@
 namespace
 {
 	constexpr double RegistryRefreshInterval = 2.0;
-	constexpr int32 PanelsPerTick = 25;
+	constexpr double UnlockRefreshInterval = 0.5;
+	// The registry can contain thousands of endpoints. Distance tests are cheap,
+	// but constructing world-space UMG widgets is not, especially while a client
+	// is still receiving its pawn and nearby buildables.
+	constexpr int32 PanelBindingsPerTick = 32;
+	constexpr int32 PanelEndpointsCreatedPerTick = 2;
+	constexpr double PanelStartupGraceSeconds = 3.0;
+	constexpr float PanelCreationDistance = 15000.0f;
+	constexpr float PanelDestructionDistance = 17500.0f;
 	constexpr float ComparisonTolerance = 0.01f;
-	constexpr float PanelSurfaceOffset = 1.5f;
-	constexpr float ItemContainerHalfWidth = 250.0f;
+	constexpr float ItemPanelSurfaceOffset = 2.0f;
+	// StorageContainerMk1_static.fbx spans X=-249.29..249.14 cm. The checker
+	// belongs on these long-side faces; collision bounds are intentionally wider
+	// and must not be used to choose the placement axis.
+	constexpr float ItemContainerHalfWidth = 249.3f;
 	constexpr float ItemContainerCentreHeight = 212.5f;
-	// The fluid buildable clearance is 14 m wide, but the cylindrical tank is
-	// much narrower. Panels belong in the free gap immediately behind the two
-	// ladders, not on the outer edge of the clearance box.
-	constexpr float FluidPanelInsetFromLadder = 40.0f;
-	constexpr float FluidFallbackPanelRadius = 615.0f;
+	// The ladder centres are 655 cm from the actor origin, while the tank skin
+	// in the four display sectors is 580 cm from it.
+	constexpr float FluidPanelInsetFromLadder = 75.0f;
+	// Keep the fluid panel just clear of the tank skin to avoid z-fighting.
+	constexpr float FluidPanelSurfaceOffset = 5.0f;
+	constexpr float FluidFallbackPanelRadius = 580.0f;
+	constexpr float FluidPanelDrawWidth = 500.0f;
+	constexpr float FluidPanelForwardAdjustment = 12.0f;
 	constexpr float FluidBuildingCentreHeight = 600.0f;
 	using FFactoryMap = std::map<UFGFactoryConnectionComponent*, FComponentFilter>;
 
@@ -117,17 +132,62 @@ namespace
 		return Result;
 	}
 
-	FRotator FacingRotation(const FVector& OutwardNormal)
-	{
-		return FRotationMatrix::MakeFromXZ(OutwardNormal.GetSafeNormal(), FVector::UpVector).Rotator();
-	}
+FRotator FacingRotation(const FVector& OutwardNormal)
+{
+	return FRotationMatrix::MakeFromXZ(OutwardNormal.GetSafeNormal(), FVector::UpVector).Rotator();
+}
+
+struct FConvexCylinderWidgetGeometry
+{
+	float ArcAngleDegrees = -10.0f;
+	FVector RelativeScale = FVector::OneVector;
+};
+
+FConvexCylinderWidgetGeometry MakeConvexCylinderWidgetGeometry(
+	const float DrawWidth,
+	const float CylinderRadius)
+{
+	const double SafeDrawWidth = FMath::Max(static_cast<double>(DrawWidth), 1.0);
+	const double Radius = FMath::Max(static_cast<double>(CylinderRadius), 1.0);
+	const double DesiredArcRadians = SafeDrawWidth / Radius;
+
+	// UE 5.6 derives the cylinder segment count from the signed arc angle.
+	// Large negative arcs therefore render zero segments. Keep a small negative
+	// render arc and restore the intended tank curvature with positive scaling.
+	constexpr double MaxNegativeArcRadians = PI / 18.0; // 10 degrees
+	const double RenderArcRadians = FMath::Min(DesiredArcRadians, MaxNegativeArcRadians);
+	const double RenderRadius = SafeDrawWidth / RenderArcRadians;
+	const double DesiredChord = 2.0 * Radius * FMath::Sin(DesiredArcRadians * 0.5);
+	const double RenderChord = 2.0 * RenderRadius * FMath::Sin(RenderArcRadians * 0.5);
+	const double DesiredSagitta = Radius * (1.0 - FMath::Cos(DesiredArcRadians * 0.5));
+	const double RenderSagitta = RenderRadius * (1.0 - FMath::Cos(RenderArcRadians * 0.5));
+
+	FConvexCylinderWidgetGeometry Result;
+	Result.ArcAngleDegrees = -static_cast<float>(FMath::RadiansToDegrees(RenderArcRadians));
+	Result.RelativeScale = FVector(
+		RenderSagitta > 1.e-6 ? DesiredSagitta / RenderSagitta : 1.0,
+		RenderChord > 1.e-6 ? DesiredChord / RenderChord : 1.0,
+		1.0);
+	return Result;
+}
+
+float ConvexCylinderComponentRadius(
+	const float DrawWidth,
+	const float CylinderRadius,
+	const float SurfaceOffset)
+{
+	const double Radius = FMath::Max(static_cast<double>(CylinderRadius), 1.0);
+	const double ArcRadians = FMath::Max(static_cast<double>(DrawWidth), 1.0) / Radius;
+	return static_cast<float>(Radius * FMath::Cos(ArcRadians * 0.5) + SurfaceOffset);
+}
 
 	UWidgetComponent* CreatePanel(
 		AFGBuildableFactory* Endpoint,
 		UClass* WidgetClass,
 		const FVector& RelativeLocation,
 		const FVector& OutwardNormal,
-		const int32 Index)
+		const int32 Index,
+		const float CylinderRadius = 0.0f)
 	{
 		if (!IsValid(Endpoint) || !WidgetClass || !Endpoint->GetRootComponent() || !Endpoint->GetWorld())
 		{
@@ -143,8 +203,21 @@ namespace
 		PanelActor->AttachToActor(Endpoint, FAttachmentTransformRules::SnapToTargetNotIncludingScale);
 		PanelActor->SetActorRelativeLocation(RelativeLocation);
 		PanelActor->SetActorRelativeRotation(FacingRotation(OutwardNormal));
+		UWidgetComponent* PanelComponent = PanelActor->GetPanelComponent();
+	if (IsValid(PanelComponent) && CylinderRadius > 0.0f)
+	{
+		PanelComponent->SetGeometryMode(EWidgetGeometryMode::Cylinder);
+		const FConvexCylinderWidgetGeometry CylinderGeometry =
+			MakeConvexCylinderWidgetGeometry(
+				PanelComponent->GetDrawSize().X,
+				CylinderRadius);
+		PanelComponent->SetCylinderArcAngle(CylinderGeometry.ArcAngleDegrees);
+		PanelComponent->SetTwoSided(true);
+		PanelComponent->SetCastShadow(false);
+		PanelComponent->SetRelativeScale3D(CylinderGeometry.RelativeScale);
+	}
 		PanelActor->Initialize(Endpoint, WidgetClass);
-		return PanelActor->GetPanelComponent();
+		return PanelComponent;
 	}
 
 	void DestroyPanel(UWidgetComponent* Panel)
@@ -159,6 +232,88 @@ namespace
 		{
 			Panel->DestroyComponent();
 		}
+	}
+
+	bool IsItemTeleportBuilding(const AActor* Endpoint)
+	{
+		if (!IsValid(Endpoint))
+		{
+			return false;
+		}
+
+		static const UClass* ItemSenderClass = LoadClass<AActor>(nullptr,
+			TEXT("/teleportitem/buildteleport.buildteleport_C"));
+		static const UClass* ItemReceiverClass = LoadClass<AActor>(nullptr,
+			TEXT("/teleportitem/receiver.receiver_C"));
+		return (ItemSenderClass && Endpoint->IsA(ItemSenderClass)) ||
+			(ItemReceiverClass && Endpoint->IsA(ItemReceiverClass));
+	}
+
+	bool UsesItemPanelLayout(
+		AFGBuildableFactory* Endpoint,
+		const ETeleportEfficiencyDomain Domain)
+	{
+		if (!IsValid(Endpoint) ||
+			Domain == ETeleportEfficiencyDomain::Item ||
+			IsItemTeleportBuilding(Endpoint))
+		{
+			return true;
+		}
+
+		TInlineComponentArray<UFGPipeConnectionComponent*> PipeConnections(Endpoint);
+		TInlineComponentArray<UFGLadderComponent*> Ladders(Endpoint);
+		return PipeConnections.IsEmpty() && Ladders.IsEmpty();
+	}
+
+	void ApplyItemPanelPlacement(
+		AFGBuildableFactory* Endpoint,
+		const TArray<TWeakObjectPtr<UWidgetComponent>>& Panels)
+	{
+		if (!IsValid(Endpoint) || Panels.Num() != 2)
+		{
+			return;
+		}
+
+		const FVector Normal = FVector::XAxisVector;
+		const FVector BodyCenter(0.0f, 0.0f, ItemContainerCentreHeight);
+		for (int32 Index = 0; Index < Panels.Num(); ++Index)
+		{
+			UWidgetComponent* Panel = Panels[Index].Get();
+			AECMTeleportEfficiencyPanelActor* PanelActor = IsValid(Panel)
+				? Cast<AECMTeleportEfficiencyPanelActor>(Panel->GetOwner())
+				: nullptr;
+			if (!IsValid(PanelActor))
+			{
+				continue;
+			}
+
+			const float Side = Index == 0 ? -1.0f : 1.0f;
+			const FVector Outward = Normal * Side;
+			PanelActor->SetActorRelativeLocation(
+				BodyCenter + Outward * (ItemContainerHalfWidth + ItemPanelSurfaceOffset));
+			PanelActor->SetActorRelativeRotation(FacingRotation(Outward));
+		}
+	}
+
+	bool TryGetLocalViewLocation(UWorld* World, FVector& OutLocation)
+	{
+		if (!IsValid(World))
+		{
+			return false;
+		}
+
+		for (FConstPlayerControllerIterator It = World->GetPlayerControllerIterator(); It; ++It)
+		{
+			APlayerController* Controller = It->Get();
+			if (!IsValid(Controller) || !Controller->IsLocalController() ||
+				!IsValid(Controller->GetPawn()))
+			{
+				continue;
+			}
+			OutLocation = Controller->GetPawn()->GetActorLocation();
+			return true;
+		}
+		return false;
 	}
 
 	UFGFactoryConnectionComponent* SelectFactoryConnector(
@@ -177,6 +332,42 @@ namespace
 		return Fallback.empty() ? nullptr : Fallback.begin()->first;
 	}
 
+	bool HasDirectPipeLink(UFGPipeConnectionComponent* Connection)
+	{
+		return IsValid(Connection) && Connection->IsConnected() &&
+			IsValid(Connection->GetPipeConnection());
+	}
+
+	void GetPipeConnectorSets(
+		AFGBuildableFactory* Endpoint,
+		TSet<UFGPipeConnectionComponent*>& Any,
+		TSet<UFGPipeConnectionComponent*>& Inputs,
+		TSet<UFGPipeConnectionComponent*>& Outputs)
+	{
+		AEfficiencyCheckerLogic2::getPipeConnectionComponents(
+			Endpoint, Any, Inputs, Outputs,
+			[](UFGPipeConnectionComponent* Connection) { return IsValid(Connection); });
+	}
+
+	UFGPipeConnectionComponent* PickPipeConnector(
+		const TSet<UFGPipeConnectionComponent*>& Connections,
+		const bool RequireDirect)
+	{
+		UFGPipeConnectionComponent* Best = nullptr;
+		for (UFGPipeConnectionComponent* Connection : Connections)
+		{
+			if (!IsValid(Connection) || (RequireDirect && !HasDirectPipeLink(Connection)))
+			{
+				continue;
+			}
+			if (!Best || Connection->GetPathName().Compare(Best->GetPathName()) < 0)
+			{
+				Best = Connection;
+			}
+		}
+		return Best;
+	}
+
 	UFGPipeConnectionComponent* SelectPipeConnector(
 		AFGBuildableFactory* Endpoint,
 		const bool WantOutput)
@@ -184,20 +375,74 @@ namespace
 		TSet<UFGPipeConnectionComponent*> Any;
 		TSet<UFGPipeConnectionComponent*> Inputs;
 		TSet<UFGPipeConnectionComponent*> Outputs;
-		AEfficiencyCheckerLogic2::getPipeConnectionComponents(
-			Endpoint, Any, Inputs, Outputs,
-			[](UFGPipeConnectionComponent* Connection) { return IsValid(Connection); });
+		GetPipeConnectorSets(Endpoint, Any, Inputs, Outputs);
 		const TSet<UFGPipeConnectionComponent*>& Preferred = WantOutput ? Outputs : Inputs;
-		if (!Preferred.IsEmpty())
-		{
-			return AEfficiencyCheckerLogic2::getFirstItem(Preferred);
-		}
-		if (!Any.IsEmpty())
-		{
-			return AEfficiencyCheckerLogic2::getFirstItem(Any);
-		}
 		const TSet<UFGPipeConnectionComponent*>& Fallback = WantOutput ? Inputs : Outputs;
-		return AEfficiencyCheckerLogic2::getFirstItem(Fallback);
+
+		// A fluid teleport endpoint exposes eight pipe ports. Always prefer a
+		// simulation-owned direct link, irrespective of TSet iteration order. A
+		// geometrically recovered link is only a last-resort graph candidate.
+		if (UFGPipeConnectionComponent* Connection = PickPipeConnector(Preferred, true))
+		{
+			return Connection;
+		}
+		if (UFGPipeConnectionComponent* Connection = PickPipeConnector(Any, true))
+		{
+			return Connection;
+		}
+		if (UFGPipeConnectionComponent* Connection = PickPipeConnector(Fallback, true))
+		{
+			return Connection;
+		}
+		if (UFGPipeConnectionComponent* Connection = PickPipeConnector(Preferred, false))
+		{
+			return Connection;
+		}
+		if (UFGPipeConnectionComponent* Connection = PickPipeConnector(Any, false))
+		{
+			return Connection;
+		}
+		return PickPipeConnector(Fallback, false);
+	}
+
+	struct FPipeEndpointState
+	{
+		bool HasDirect = false;
+		bool HasRecoverable = false;
+	};
+
+	FPipeEndpointState GetPipeEndpointState(AFGBuildableFactory* Endpoint)
+	{
+		FPipeEndpointState Result;
+		bool ReportsConnectionWithoutPointer = false;
+		TInlineComponentArray<UFGPipeConnectionComponent*> Components(Endpoint);
+		for (UFGPipeConnectionComponent* Connection : Components)
+		{
+			if (HasDirectPipeLink(Connection))
+			{
+				Result.HasDirect = true;
+			}
+			else
+			{
+				ReportsConnectionWithoutPointer |= IsValid(Connection) && Connection->IsConnected();
+			}
+		}
+
+		TSet<UFGPipeConnectionComponent*> Any;
+		TSet<UFGPipeConnectionComponent*> Inputs;
+		TSet<UFGPipeConnectionComponent*> Outputs;
+		GetPipeConnectorSets(Endpoint, Any, Inputs, Outputs);
+		auto ContainsRecovered = [](const TSet<UFGPipeConnectionComponent*>& Connections)
+		{
+			for (UFGPipeConnectionComponent* Connection : Connections)
+			{
+				if (IsValid(Connection) && !HasDirectPipeLink(Connection)) return true;
+			}
+			return false;
+		};
+		Result.HasRecoverable = ReportsConnectionWithoutPointer ||
+			ContainsRecovered(Any) || ContainsRecovered(Inputs) || ContainsRecovered(Outputs);
+		return Result;
 	}
 
 	UFGConnectionComponent* ResolveConnected(UFGConnectionComponent* Connection)
@@ -251,7 +496,15 @@ bool UECMTeleportEfficiencySubsystem::ShouldCreateSubsystem(UObject* Outer) cons
 void UECMTeleportEfficiencySubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
 	Super::Initialize(Collection);
+	MainCheckerSchematic = LoadSchematic(
+		TEXT("/EfficiencyCheckerMod/Schematics/Schem_EfficiencyChecker.Schem_EfficiencyChecker_C"));
+	HandToolCheckerSchematic = LoadSchematic(
+		TEXT("/EfficiencyCheckerMod/Schematics/Schem_EfficiencyChecker_HandTool.Schem_EfficiencyChecker_HandTool_C"));
 	NextRegistryRefreshSeconds = 0.0;
+	NextUnlockRefreshSeconds = 0.0;
+	PanelActivationSeconds = -1.0;
+	CachedCheckerFeatureUnlocked = false;
+	WasUnlocked = false;
 }
 
 void UECMTeleportEfficiencySubsystem::Deinitialize()
@@ -259,23 +512,28 @@ void UECMTeleportEfficiencySubsystem::Deinitialize()
 	DestroyAllPanels();
 	Replicator = nullptr;
 	FrequencyWork.Empty();
+	RequestedRevisions.Empty();
+	MainCheckerSchematic = nullptr;
+	HandToolCheckerSchematic = nullptr;
+	CachedCheckerFeatureUnlocked = false;
 	Super::Deinitialize();
 }
 
 bool UECMTeleportEfficiencySubsystem::IsCheckerFeatureUnlocked() const
 {
-	AFGSchematicManager* Manager = AFGSchematicManager::Get(GetWorld());
-	if (!Manager)
+	UWorld* World = GetWorld();
+	AFGSchematicManager* Manager = IsValid(World)
+		? AFGSchematicManager::Get(World)
+		: nullptr;
+	if (!IsValid(Manager))
 	{
 		return false;
 	}
 
-	static TSubclassOf<UFGSchematic> MainSchematic = LoadSchematic(
-		TEXT("/EfficiencyCheckerMod/Schematics/Schem_EfficiencyChecker.Schem_EfficiencyChecker_C"));
-	static TSubclassOf<UFGSchematic> HandToolSchematic = LoadSchematic(
-		TEXT("/EfficiencyCheckerMod/Schematics/Schem_EfficiencyChecker_HandTool.Schem_EfficiencyChecker_HandTool_C"));
-	return (MainSchematic && Manager->IsSchematicPurchased(MainSchematic)) ||
-		(HandToolSchematic && Manager->IsSchematicPurchased(HandToolSchematic));
+	const UClass* MainClass = MainCheckerSchematic.Get();
+	const UClass* HandToolClass = HandToolCheckerSchematic.Get();
+	return (IsValid(MainClass) && Manager->IsSchematicPurchased(MainCheckerSchematic)) ||
+		(IsValid(HandToolClass) && Manager->IsSchematicPurchased(HandToolCheckerSchematic));
 }
 
 void UECMTeleportEfficiencySubsystem::ResolveReplicator()
@@ -322,7 +580,17 @@ void UECMTeleportEfficiencySubsystem::RefreshRegistry()
 
 	TSet<uint64> LiveFrequencyKeys;
 	TSet<TWeakObjectPtr<AFGBuildableFactory>> LiveEndpoints;
-	auto AddEndpoint = [Common, &LiveFrequencyKeys, &LiveEndpoints, this](
+	TMap<TWeakObjectPtr<AFGBuildableFactory>, int32> ExistingBindingByEndpoint;
+	for (int32 Index = 0; Index < PanelBindings.Num(); ++Index)
+	{
+		if (PanelBindings[Index].Endpoint.IsValid())
+		{
+			ExistingBindingByEndpoint.Add(PanelBindings[Index].Endpoint, Index);
+		}
+	}
+	const bool NeedsLocalPanels = GetWorld()->GetNetMode() != NM_DedicatedServer;
+	auto AddEndpoint = [Common, &LiveFrequencyKeys, &LiveEndpoints,
+		&ExistingBindingByEndpoint, NeedsLocalPanels, this](
 		const TWeakObjectPtr<AFGBuildableFactory>& WeakEndpoint,
 		const ETeleportEfficiencyDomain Domain)
 	{
@@ -338,18 +606,44 @@ void UECMTeleportEfficiencySubsystem::RefreshRegistry()
 
 		LiveEndpoints.Add(Endpoint);
 		LiveFrequencyKeys.Add(AECMTeleportEfficiencyReplicator::MakeKey(Domain, Frequency));
-		FECMTeleportPanelBinding* Binding = PanelBindings.FindByPredicate(
-			[Endpoint](const FECMTeleportPanelBinding& Candidate)
-			{
-				return Candidate.Endpoint == Endpoint;
-			});
-		if (!Binding)
+		if (!NeedsLocalPanels)
+		{
+			return;
+		}
+
+		// Some endpoints can briefly appear in both CommonInfo registries while
+		// they are being refreshed. Item placement must win in that case;
+		// otherwise the item building incorrectly receives the fluid-tank layout.
+		ETeleportEfficiencyDomain PanelDomain = Domain;
+		int64 PanelFrequency = Frequency;
+		int64 ItemFrequency = 0;
+		if (Common->TryGetItemTeleportFrequency(Endpoint, ItemFrequency))
+		{
+			PanelDomain = ETeleportEfficiencyDomain::Item;
+			PanelFrequency = ItemFrequency;
+		}
+
+		FECMTeleportPanelBinding* Binding = nullptr;
+		if (const int32* ExistingIndex = ExistingBindingByEndpoint.Find(Endpoint))
+		{
+			Binding = &PanelBindings[*ExistingIndex];
+		}
+		else
 		{
 			Binding = &PanelBindings.AddDefaulted_GetRef();
 			Binding->Endpoint = Endpoint;
+			ExistingBindingByEndpoint.Add(Endpoint, PanelBindings.Num() - 1);
 		}
-		Binding->Domain = Domain;
-		Binding->Frequency = Frequency;
+		if (Binding->Domain != PanelDomain && !Binding->Panels.IsEmpty())
+		{
+			for (const TWeakObjectPtr<UWidgetComponent>& WeakPanel : Binding->Panels)
+			{
+				if (UWidgetComponent* Panel = WeakPanel.Get()) DestroyPanel(Panel);
+			}
+			Binding->Panels.Empty();
+		}
+		Binding->Domain = PanelDomain;
+		Binding->Frequency = PanelFrequency;
 	};
 
 	for (const auto& Endpoint : ItemEmitters) AddEndpoint(Endpoint, ETeleportEfficiencyDomain::Item);
@@ -386,24 +680,56 @@ void UECMTeleportEfficiencySubsystem::RefreshRegistry()
 	if (IsValid(Replicator) && Replicator->HasAuthority())
 	{
 		Replicator->RemoveSnapshotsNotIn(LiveFrequencyKeys);
+		for (auto It = RequestedRevisions.CreateIterator(); It; ++It)
+		{
+			if (!LiveFrequencyKeys.Contains(It.Key()))
+			{
+				It.RemoveCurrent();
+			}
+		}
 	}
 }
 
-FTeleportEfficiencySnapshot UECMTeleportEfficiencySubsystem::CalculateFrequency(
-	const FFrequencyWork& Work) const
+bool UECMTeleportEfficiencySubsystem::CalculateFrequency(
+	const FFrequencyWork& Work,
+	FTeleportEfficiencySnapshot& OutSnapshot) const
 {
-	FTeleportEfficiencySnapshot Result;
+	FTeleportEfficiencySnapshot& Result = OutSnapshot;
+	Result = FTeleportEfficiencySnapshot();
 	Result.Domain = Work.Domain;
 	Result.Frequency = Work.Frequency;
 	Result.ResourceForm = Work.Domain == ETeleportEfficiencyDomain::Item
 		? EResourceForm::RF_SOLID
 		: EResourceForm::RF_LIQUID;
+	const uint64 FrequencyKey = AECMTeleportEfficiencyReplicator::MakeKey(
+		Work.Domain, Work.Frequency);
+	if (IsValid(Replicator))
+	{
+		if (const FTeleportEfficiencySnapshot* Previous =
+			Replicator->FindSnapshot(Work.Domain, Work.Frequency))
+		{
+			Result.MachineStatusIncludeType = Previous->MachineStatusIncludeType;
+			Result.CalculationRevision = Previous->CalculationRevision;
+		}
+	}
+	if (const uint32* RequestedRevision = RequestedRevisions.Find(FrequencyKey))
+	{
+		Result.CalculationRevision = FMath::Max(
+			Result.CalculationRevision, *RequestedRevision);
+	}
+	if (Work.Frequency == 0)
+	{
+		// Frequency zero is an intentionally disabled compatibility channel.
+		// Keep it manageable in the UI, but never report physical networks as
+		// active teleport production or consumption.
+		return true;
+	}
 
 	ACommonInfoSubsystem* Common = ACommonInfoSubsystem::Get(GetWorld());
 	if (!IsValid(Common))
 	{
 		Result.Overflow = true;
-		return Result;
+		return true;
 	}
 
 	TArray<TWeakObjectPtr<AFGBuildableFactory>> Emitters;
@@ -436,13 +762,47 @@ FTeleportEfficiencySnapshot UECMTeleportEfficiencySubsystem::CalculateFrequency(
 	if (Work.Domain == ETeleportEfficiencyDomain::Fluid)
 	{
 		Result.ResourceForm = ResolveFluidForm(Emitters, Receivers, FluidDescriptor);
+
+		// A teleport frequency with no physically connected pipe on either side
+		// must publish an explicit zero snapshot. This prevents the last valid
+		// production/consumption values from surviving after every pipe is removed.
+		bool HasPhysicalPipe = false;
+		bool HasRecoverablePipe = false;
+		for (const TWeakObjectPtr<AFGBuildableFactory>& WeakEmitter : Emitters)
+		{
+			AFGBuildableFactory* Emitter = WeakEmitter.Get();
+			if (!IsValid(Emitter)) continue;
+			const FPipeEndpointState State = GetPipeEndpointState(Emitter);
+			HasPhysicalPipe |= State.HasDirect;
+			HasRecoverablePipe |= State.HasRecoverable;
+		}
+		for (const TWeakObjectPtr<AFGBuildableFactory>& WeakReceiver : Receivers)
+		{
+			AFGBuildableFactory* Receiver = WeakReceiver.Get();
+			if (!IsValid(Receiver)) continue;
+			const FPipeEndpointState State = GetPipeEndpointState(Receiver);
+			HasPhysicalPipe |= State.HasDirect;
+			HasRecoverablePipe |= State.HasRecoverable;
+		}
+		if (HasRecoverablePipe)
+		{
+			// A geometrically snapped link, or IsConnected without a valid native
+			// pointer, means the pipe subsystem is still rebuilding/replicating its
+			// topology. Keep the last good panel values and retry on the next work
+			// cycle instead of replacing them with a false zero snapshot.
+			return false;
+		}
+		if (!HasPhysicalPipe)
+		{
+			return true;
+		}
 	}
 
 	auto Prepare = [this, &Result, FluidDescriptor](CollectSettings& Settings)
 	{
 		Settings.SetResourceForm(Result.ResourceForm);
 		Settings.SetBuildableSubsystem(AFGBuildableSubsystem::Get(GetWorld()));
-		Settings.SetMachineStatusIncludeType(TO_EMachineStatusIncludeType(EMachineStatusIncludeType::MSIT_All));
+		Settings.SetMachineStatusIncludeType(Result.MachineStatusIncludeType);
 		Settings.SetLimitedThroughput(TNumericLimits<float>::Max());
 		Settings.SetTimeout(time(nullptr) + 8);
 		if (FluidDescriptor)
@@ -455,12 +815,22 @@ FTeleportEfficiencySnapshot UECMTeleportEfficiencySubsystem::CalculateFrequency(
 	CollectSettings InputSettings;
 	Prepare(InputSettings);
 	UFGConnectionComponent* InputStart = nullptr;
-	if (!Receivers.IsEmpty())
+	if (Work.Domain == ETeleportEfficiencyDomain::Item && !Receivers.IsEmpty())
 	{
 		AFGBuildableFactory* Receiver = Receivers[0].Get();
-		InputStart = Work.Domain == ETeleportEfficiencyDomain::Item
-			? static_cast<UFGConnectionComponent*>(SelectFactoryConnector(Receiver, true))
-			: static_cast<UFGConnectionComponent*>(SelectPipeConnector(Receiver, true));
+		InputStart = static_cast<UFGConnectionComponent*>(SelectFactoryConnector(Receiver, true));
+	}
+	else if (Work.Domain == ETeleportEfficiencyDomain::Fluid)
+	{
+		for (const TWeakObjectPtr<AFGBuildableFactory>& WeakReceiver : Receivers)
+		{
+			UFGPipeConnectionComponent* Candidate = SelectPipeConnector(WeakReceiver.Get(), true);
+			if (ResolveConnected(Candidate))
+			{
+				InputStart = Candidate;
+				break;
+			}
+		}
 	}
 	if (InputStart)
 	{
@@ -475,25 +845,49 @@ FTeleportEfficiencySnapshot UECMTeleportEfficiencySubsystem::CalculateFrequency(
 		// building it. Walk every physical transmitter input independently so the
 		// production panel is already meaningful before a receiver exists.
 		float CombinedLimit = 0.0f;
+		auto SharedSeenActors = InputSettings.GetSeenActors();
+		auto SharedConnectedActors = InputSettings.GetConnected();
 		for (const TWeakObjectPtr<AFGBuildableFactory>& WeakEmitter : Emitters)
 		{
 			AFGBuildableFactory* Emitter = WeakEmitter.Get();
-			UFGConnectionComponent* LocalStart = Work.Domain == ETeleportEfficiencyDomain::Item
-				? static_cast<UFGConnectionComponent*>(SelectFactoryConnector(Emitter, false))
-				: static_cast<UFGConnectionComponent*>(SelectPipeConnector(Emitter, false));
-			UFGConnectionComponent* ConnectedStart = ResolveConnected(LocalStart);
-			if (!ConnectedStart) continue;
-
-			CollectSettings Branch;
-			Prepare(Branch);
-			Branch.SetConnector(ConnectedStart);
-			AEfficiencyCheckerLogic2::collectInput(Common, Branch);
-			for (const auto& Entry : Branch.GetInjectedInput())
+			TArray<UFGConnectionComponent*> LocalStarts;
+			if (Work.Domain == ETeleportEfficiencyDomain::Item)
 			{
-				InputSettings.GetInjectedInput()[Entry.first] += Entry.second;
+				LocalStarts.Add(SelectFactoryConnector(Emitter, false));
 			}
-			CombinedLimit += NormaliseLimit(Branch.GetLimitedThroughput(), Branch.GetInjectedInputTotal());
-			Result.Overflow |= Branch.GetOverflow();
+			else
+			{
+				// Start on the transmitter actor itself. The generic fluid-integrant
+				// walker then fans out through all eight physical input ports in one
+				// coherent graph. Starting independently on the external pipe side
+				// could make a T/floor junction seen by the first branch hide producers
+				// that were only reachable from a later branch.
+				UFGPipeConnectionComponent* PipeStart = SelectPipeConnector(Emitter, false);
+				if (HasDirectPipeLink(PipeStart))
+				{
+					LocalStarts.Add(PipeStart);
+				}
+			}
+
+			for (UFGConnectionComponent* LocalStart : LocalStarts)
+			{
+				UFGConnectionComponent* BranchStart = Work.Domain == ETeleportEfficiencyDomain::Fluid
+					? LocalStart : ResolveConnected(LocalStart);
+				if (!BranchStart) continue;
+
+				CollectSettings Branch;
+				Prepare(Branch);
+				Branch.SetSeenActorsPtr(&SharedSeenActors);
+				Branch.SetConnectedPtr(&SharedConnectedActors);
+				Branch.SetConnector(BranchStart);
+				AEfficiencyCheckerLogic2::collectInput(Common, Branch);
+				for (const auto& Entry : Branch.GetInjectedInput())
+				{
+					InputSettings.GetInjectedInput()[Entry.first] += Entry.second;
+				}
+				CombinedLimit += NormaliseLimit(Branch.GetLimitedThroughput(), Branch.GetInjectedInputTotal());
+				Result.Overflow |= Branch.GetOverflow();
+			}
 		}
 		InputSettings.SetLimitedThroughput(CombinedLimit);
 		Result.InjectedInput = InputSettings.GetInjectedInputTotal();
@@ -503,12 +897,22 @@ FTeleportEfficiencySnapshot UECMTeleportEfficiencySubsystem::CalculateFrequency(
 	Prepare(OutputSettings);
 	OutputSettings.SetInjectedInput(InputSettings.GetInjectedInput());
 	UFGConnectionComponent* OutputStart = nullptr;
-	if (!Emitters.IsEmpty())
+	if (Work.Domain == ETeleportEfficiencyDomain::Item && !Emitters.IsEmpty())
 	{
 		AFGBuildableFactory* Emitter = Emitters[0].Get();
-		OutputStart = Work.Domain == ETeleportEfficiencyDomain::Item
-			? static_cast<UFGConnectionComponent*>(SelectFactoryConnector(Emitter, false))
-			: static_cast<UFGConnectionComponent*>(SelectPipeConnector(Emitter, false));
+		OutputStart = static_cast<UFGConnectionComponent*>(SelectFactoryConnector(Emitter, false));
+	}
+	else if (Work.Domain == ETeleportEfficiencyDomain::Fluid)
+	{
+		for (const TWeakObjectPtr<AFGBuildableFactory>& WeakEmitter : Emitters)
+		{
+			UFGPipeConnectionComponent* Candidate = SelectPipeConnector(WeakEmitter.Get(), false);
+			if (ResolveConnected(Candidate))
+			{
+				OutputStart = Candidate;
+				break;
+			}
+		}
 	}
 	if (OutputStart && !Result.Overflow)
 	{
@@ -522,26 +926,48 @@ FTeleportEfficiencySnapshot UECMTeleportEfficiencySubsystem::CalculateFrequency(
 		// Symmetric construction-time fallback for a frequency containing only
 		// receivers. Each receiver output is an independent downstream branch.
 		float CombinedLimit = 0.0f;
+		auto SharedSeenActors = OutputSettings.GetSeenActors();
+		auto SharedConnectedActors = OutputSettings.GetConnected();
 		for (const TWeakObjectPtr<AFGBuildableFactory>& WeakReceiver : Receivers)
 		{
 			AFGBuildableFactory* Receiver = WeakReceiver.Get();
-			UFGConnectionComponent* LocalStart = Work.Domain == ETeleportEfficiencyDomain::Item
-				? static_cast<UFGConnectionComponent*>(SelectFactoryConnector(Receiver, true))
-				: static_cast<UFGConnectionComponent*>(SelectPipeConnector(Receiver, true));
-			UFGConnectionComponent* ConnectedStart = ResolveConnected(LocalStart);
-			if (!ConnectedStart) continue;
-
-			CollectSettings Branch;
-			Prepare(Branch);
-			Branch.SetInjectedInput(InputSettings.GetInjectedInput());
-			Branch.SetConnector(ConnectedStart);
-			AEfficiencyCheckerLogic2::collectOutput(Common, Branch);
-			for (const auto& Entry : Branch.GetRequiredOutput())
+			TArray<UFGConnectionComponent*> LocalStarts;
+			if (Work.Domain == ETeleportEfficiencyDomain::Item)
 			{
-				OutputSettings.GetRequiredOutput()[Entry.first] += Entry.second;
+				LocalStarts.Add(SelectFactoryConnector(Receiver, true));
 			}
-			CombinedLimit += NormaliseLimit(Branch.GetLimitedThroughput(), Branch.GetRequiredOutputTotal());
-			Result.Overflow |= Branch.GetOverflow();
+			else
+			{
+				// Symmetric consumption-only path for a frequency containing receivers
+				// without a transmitter: enter the receiver actor once and let the
+				// integrant walker discover every local output branch.
+				UFGPipeConnectionComponent* PipeStart = SelectPipeConnector(Receiver, true);
+				if (HasDirectPipeLink(PipeStart))
+				{
+					LocalStarts.Add(PipeStart);
+				}
+			}
+
+			for (UFGConnectionComponent* LocalStart : LocalStarts)
+			{
+				UFGConnectionComponent* BranchStart = Work.Domain == ETeleportEfficiencyDomain::Fluid
+					? LocalStart : ResolveConnected(LocalStart);
+				if (!BranchStart) continue;
+
+				CollectSettings Branch;
+				Prepare(Branch);
+				Branch.SetSeenActorsPtr(&SharedSeenActors);
+				Branch.SetConnectedPtr(&SharedConnectedActors);
+				Branch.SetInjectedInput(InputSettings.GetInjectedInput());
+				Branch.SetConnector(BranchStart);
+				AEfficiencyCheckerLogic2::collectOutput(Common, Branch);
+				for (const auto& Entry : Branch.GetRequiredOutput())
+				{
+					OutputSettings.GetRequiredOutput()[Entry.first] += Entry.second;
+				}
+				CombinedLimit += NormaliseLimit(Branch.GetLimitedThroughput(), Branch.GetRequiredOutputTotal());
+				Result.Overflow |= Branch.GetOverflow();
+			}
 		}
 		OutputSettings.SetLimitedThroughput(CombinedLimit);
 		Result.RequiredOutput = OutputSettings.GetRequiredOutputTotal();
@@ -568,7 +994,7 @@ FTeleportEfficiencySnapshot UECMTeleportEfficiencySubsystem::CalculateFrequency(
 	{
 		Result.LimitedThroughput = FMath::Max(InputLimit, OutputLimit);
 	}
-	return Result;
+	return true;
 }
 
 void UECMTeleportEfficiencySubsystem::ProcessOneFrequency()
@@ -578,7 +1004,19 @@ void UECMTeleportEfficiencySubsystem::ProcessOneFrequency()
 	{
 		return;
 	}
-	Replicator->UpsertSnapshot(CalculateFrequency(FrequencyWork[FrequencyWorkIndex++]));
+	FTeleportEfficiencySnapshot Snapshot;
+	const FFrequencyWork& Work = FrequencyWork[FrequencyWorkIndex++];
+	if (CalculateFrequency(Work, Snapshot))
+	{
+		Replicator->UpsertSnapshot(Snapshot);
+		const uint64 Key = AECMTeleportEfficiencyReplicator::MakeKey(
+			Snapshot.Domain, Snapshot.Frequency);
+		if (const uint32* RequestedRevision = RequestedRevisions.Find(Key);
+			RequestedRevision && *RequestedRevision <= Snapshot.CalculationRevision)
+		{
+			RequestedRevisions.Remove(Key);
+		}
+	}
 }
 
 void UECMTeleportEfficiencySubsystem::EnsurePanels(FECMTeleportPanelBinding& Binding)
@@ -599,17 +1037,17 @@ void UECMTeleportEfficiencySubsystem::EnsurePanels(FECMTeleportPanelBinding& Bin
 	const FBox Bounds = LocalBounds(Endpoint);
 	const FVector Center = Bounds.GetCenter();
 	const FVector Extent = Bounds.GetExtent();
-	if (Binding.Domain == ETeleportEfficiencyDomain::Item)
+	if (UsesItemPanelLayout(Endpoint, Binding.Domain))
 	{
-		const bool LongAlongX = Extent.X >= Extent.Y;
-		const FVector Normal = LongAlongX ? FVector::YAxisVector : FVector::XAxisVector;
-		// Use the actual 10 m x 5 m x 4.25 m container body rather than cached
-		// bounds. Cached bounds also include connectors and decorative meshes.
+		// The FBX is 10.27 m along local Y and 4.98 m along local X. Place the
+		// checker on the X faces directly, independently of collision bounds.
+		const FVector Normal = FVector::XAxisVector;
 		const FVector BodyCenter(0.0f, 0.0f, ItemContainerCentreHeight);
 		for (int32 Side = -1; Side <= 1; Side += 2)
 		{
 			const FVector Outward = Normal * static_cast<float>(Side);
-			const FVector Location = BodyCenter + Outward * (ItemContainerHalfWidth + PanelSurfaceOffset);
+			const FVector Location = BodyCenter + Outward *
+				(ItemContainerHalfWidth + ItemPanelSurfaceOffset);
 			if (UWidgetComponent* Panel = CreatePanel(
 				Endpoint, WidgetClass, Location, Outward, Binding.Panels.Num()))
 			{
@@ -659,16 +1097,22 @@ void UECMTeleportEfficiencySubsystem::EnsurePanels(FECMTeleportPanelBinding& Bin
 	const float PanelRadius = LadderRadius > FluidPanelInsetFromLadder
 		? LadderRadius - FluidPanelInsetFromLadder
 		: FluidFallbackPanelRadius;
-	// Use the ladder only as a direction/depth reference. Both TeleportItem
-	// fluid buildings have an equivalent ladder on the opposite side, so create
-	// one inward-mounted panel for each side.
-	const FVector BodyCenter(0.0f, 0.0f, PanelHeight);
-	for (int32 Side = -1; Side <= 1; Side += 2)
+	// Start from the apothem-aligned position and keep the fluid checker at its
+	// independently tuned distance from the tank.
+	const float PanelComponentRadius = ConvexCylinderComponentRadius(
+		FluidPanelDrawWidth, PanelRadius, FluidPanelSurfaceOffset) +
+		FluidPanelForwardAdjustment;
+	// Use the ladder as the cardinal reference, then place four checker panels
+	// halfway between ladders and pipe banks. This is the same free band used
+	// by TeleportItem's frequency and icon displays.
+	for (int32 Sector = 0; Sector < 4; ++Sector)
 	{
-		const FVector Outward = LadderDirection * static_cast<float>(Side);
-		const FVector Location = BodyCenter + Outward * PanelRadius;
+		const FVector Outward = LadderDirection.RotateAngleAxis(
+			45.0f + 90.0f * static_cast<float>(Sector), FVector::UpVector).GetSafeNormal();
+		const FVector Location = FVector(0.0f, 0.0f, PanelHeight) +
+			Outward * PanelComponentRadius;
 		if (UWidgetComponent* Panel = CreatePanel(
-			Endpoint, WidgetClass, Location, Outward, Binding.Panels.Num()))
+			Endpoint, WidgetClass, Location, Outward, Binding.Panels.Num(), PanelRadius))
 		{
 			Binding.Panels.Add(Panel);
 		}
@@ -705,25 +1149,34 @@ bool UECMTeleportEfficiencySubsystem::TryGetEndpointSnapshot(
 	return false;
 }
 
-bool UECMTeleportEfficiencySubsystem::RequestEndpointRecalculation(const UObject* Endpoint)
+bool UECMTeleportEfficiencySubsystem::ResolveEndpointWork(
+	const UObject* Endpoint,
+	FFrequencyWork& OutWork) const
 {
-	AActor* EndpointActor = Cast<AActor>(const_cast<UObject*>(Endpoint));
+	const AActor* EndpointActor = Cast<AActor>(Endpoint);
 	ACommonInfoSubsystem* Common = ACommonInfoSubsystem::Get(GetWorld());
-	if (!IsValid(EndpointActor) || !EndpointActor->HasAuthority() || !IsValid(Common))
+	if (!IsValid(EndpointActor) || !IsValid(Common))
 	{
 		return false;
 	}
 
-	FFrequencyWork Requested;
-	if (!Common->TryGetItemTeleportFrequency(EndpointActor, Requested.Frequency))
+	OutWork = FFrequencyWork();
+	if (!Common->TryGetItemTeleportFrequency(
+		const_cast<AActor*>(EndpointActor), OutWork.Frequency))
 	{
-		Requested.Domain = ETeleportEfficiencyDomain::Fluid;
-		if (!Common->TryGetFluidTeleportFrequency(EndpointActor, Requested.Frequency))
+		OutWork.Domain = ETeleportEfficiencyDomain::Fluid;
+		if (!Common->TryGetFluidTeleportFrequency(
+			const_cast<AActor*>(EndpointActor), OutWork.Frequency))
 		{
 			return false;
 		}
 	}
+	return true;
+}
 
+bool UECMTeleportEfficiencySubsystem::PromoteFrequencyWork(
+	const FFrequencyWork& Requested)
+{
 	// Promote an already pending calculation, otherwise insert one at the cursor.
 	// ProcessOneFrequency still performs at most one expensive graph crawl per tick.
 	for (int32 Index = FrequencyWorkIndex; Index < FrequencyWork.Num(); ++Index)
@@ -737,6 +1190,56 @@ bool UECMTeleportEfficiencySubsystem::RequestEndpointRecalculation(const UObject
 	}
 	FrequencyWork.Insert(Requested, FrequencyWorkIndex);
 	return true;
+}
+
+bool UECMTeleportEfficiencySubsystem::RequestEndpointRecalculation(const UObject* Endpoint)
+{
+	const AActor* EndpointActor = Cast<AActor>(Endpoint);
+	FFrequencyWork Requested;
+	if (!IsValid(EndpointActor) || !EndpointActor->HasAuthority() ||
+		!ResolveEndpointWork(Endpoint, Requested))
+	{
+		return false;
+	}
+
+	const uint64 Key = AECMTeleportEfficiencyReplicator::MakeKey(
+		Requested.Domain, Requested.Frequency);
+	uint32 BaseRevision = RequestedRevisions.FindRef(Key);
+	if (IsValid(Replicator))
+	{
+		if (const FTeleportEfficiencySnapshot* Existing =
+			Replicator->FindSnapshot(Requested.Domain, Requested.Frequency))
+		{
+			BaseRevision = FMath::Max(BaseRevision, Existing->CalculationRevision);
+		}
+	}
+	RequestedRevisions.Add(Key,
+		BaseRevision == MAX_uint32 ? 1u : BaseRevision + 1u);
+	return PromoteFrequencyWork(Requested);
+}
+
+bool UECMTeleportEfficiencySubsystem::SetEndpointMachineStatusIncludeType(
+	const UObject* Endpoint,
+	const int32 IncludeType)
+{
+	const AActor* EndpointActor = Cast<AActor>(Endpoint);
+	const int32 ValidMask =
+		TO_EMachineStatusIncludeType(EMachineStatusIncludeType::MSIT_All);
+	FFrequencyWork Work;
+	if (!IsValid(EndpointActor) || !EndpointActor->HasAuthority() ||
+		(IncludeType & ~ValidMask) != 0 || !ResolveEndpointWork(Endpoint, Work))
+	{
+		return false;
+	}
+
+	ResolveReplicator();
+	if (!IsValid(Replicator) || !Replicator->HasAuthority() ||
+		!Replicator->SetMachineStatusIncludeType(
+			Work.Domain, Work.Frequency, IncludeType))
+	{
+		return false;
+	}
+	return RequestEndpointRecalculation(Endpoint);
 }
 
 void UECMTeleportEfficiencySubsystem::UpdatePanel(
@@ -759,18 +1262,20 @@ void UECMTeleportEfficiencySubsystem::UpdatePanel(
 	SetVisibility(Widget, TEXT("lblCompatibility"), ESlateVisibility::Collapsed);
 	SetVisibility(Widget, TEXT("txtInputValue"), ESlateVisibility::Collapsed);
 	SetVisibility(Widget, TEXT("txtOutputValue"), ESlateVisibility::Collapsed);
+	// This widget instance represents an entire teleport frequency. A physical
+	// throughput limit is not meaningful here, so collapse only the middle row
+	// on attached panels; regular Efficiency Checker buildings stay unchanged.
+	SetVisibility(Widget, TEXT("brdThroughput"), ESlateVisibility::Collapsed);
+	SetVisibility(Widget, TEXT("Spacer_61"), ESlateVisibility::Collapsed);
 
 	const bool IsFluid = Snapshot && Snapshot->ResourceForm != EResourceForm::RF_SOLID;
 	const FText Unit = IsFluid ? FText::FromString(TEXT("m³/min")) : FText::FromString(TEXT("items/min"));
 	SetText(Widget, TEXT("TextBlock_79"), Unit);
-	SetText(Widget, TEXT("TextBlock_83"), Unit);
 	SetText(Widget, TEXT("TextBlock_87"), Unit);
 
 	const float Input = Snapshot ? Snapshot->InjectedInput : 0.0f;
-	const float Limit = Snapshot ? Snapshot->LimitedThroughput : 0.0f;
 	const float Output = Snapshot ? Snapshot->RequiredOutput : 0.0f;
 	SetText(Widget, TEXT("lblInputValue"), Snapshot ? RateText(Input) : FText::FromString(TEXT("--")));
-	SetText(Widget, TEXT("lblThroughputValue"), Snapshot ? RateText(Limit) : FText::FromString(TEXT("--")));
 	SetText(Widget, TEXT("lblOutputValue"), Snapshot ? RateText(Output) : FText::FromString(TEXT("--")));
 
 	UMaterialInterface* Green = LoadObject<UMaterialInterface>(nullptr,
@@ -782,10 +1287,8 @@ void UECMTeleportEfficiencySubsystem::UpdatePanel(
 	const bool HasDemand = Snapshot && !Snapshot->Overflow && Output > ComparisonTolerance;
 	SetBorderMaterial(Widget, TEXT("brdInput"), HasDemand
 		? (Input + ComparisonTolerance >= Output ? Green : Red) : Neutral);
-	SetBorderMaterial(Widget, TEXT("brdThroughput"), HasDemand
-		? (Limit + ComparisonTolerance >= Output ? Green : Red) : Neutral);
 	SetBorderMaterial(Widget, TEXT("brdOutput"), HasDemand
-		? (Input + ComparisonTolerance >= Output && Limit + ComparisonTolerance >= Output ? Green : Red)
+		? (Input + ComparisonTolerance >= Output ? Green : Red)
 		: Neutral);
 }
 
@@ -797,11 +1300,80 @@ void UECMTeleportEfficiencySubsystem::RefreshPanelsBatch()
 		return;
 	}
 
-	for (int32 Count = 0; Count < PanelsPerTick && !PanelBindings.IsEmpty(); ++Count)
+	FVector LocalViewLocation;
+	if (!TryGetLocalViewLocation(GetWorld(), LocalViewLocation))
+	{
+		PanelActivationSeconds = -1.0;
+		return;
+	}
+
+	const double Now = GetWorld()->GetTimeSeconds();
+	if (PanelActivationSeconds < 0.0)
+	{
+		// Give actor discovery and possession priority. The panels are purely
+		// informational and do not need to compete with the initial join.
+		PanelActivationSeconds = Now + PanelStartupGraceSeconds;
+		return;
+	}
+	if (Now < PanelActivationSeconds)
+	{
+		return;
+	}
+
+	int32 RemainingCreationBudget = PanelEndpointsCreatedPerTick;
+	for (int32 Count = 0; Count < PanelBindingsPerTick && !PanelBindings.IsEmpty(); ++Count)
 	{
 		if (PanelRefreshIndex >= PanelBindings.Num()) PanelRefreshIndex = 0;
 		FECMTeleportPanelBinding& Binding = PanelBindings[PanelRefreshIndex++];
-		EnsurePanels(Binding);
+		AFGBuildableFactory* Endpoint = Binding.Endpoint.Get();
+		if (!IsValid(Endpoint))
+		{
+			continue;
+		}
+
+		Binding.Panels.RemoveAll(
+			[](const TWeakObjectPtr<UWidgetComponent>& Panel)
+			{
+				return !Panel.IsValid();
+			});
+
+		const bool UseItemLayout = UsesItemPanelLayout(Endpoint, Binding.Domain);
+		if (UseItemLayout && !Binding.Panels.IsEmpty() && Binding.Panels.Num() != 2)
+		{
+			for (const TWeakObjectPtr<UWidgetComponent>& WeakPanel : Binding.Panels)
+			{
+				if (UWidgetComponent* Panel = WeakPanel.Get()) DestroyPanel(Panel);
+			}
+			Binding.Panels.Empty();
+		}
+
+		const float DistanceSquared = FVector::DistSquared(
+			LocalViewLocation, Endpoint->GetActorLocation());
+		if (DistanceSquared > FMath::Square(PanelDestructionDistance))
+		{
+			for (const TWeakObjectPtr<UWidgetComponent>& WeakPanel : Binding.Panels)
+			{
+				if (UWidgetComponent* Panel = WeakPanel.Get()) DestroyPanel(Panel);
+			}
+			Binding.Panels.Empty();
+			continue;
+		}
+
+		if (Binding.Panels.IsEmpty())
+		{
+			if (DistanceSquared > FMath::Square(PanelCreationDistance) ||
+				RemainingCreationBudget <= 0)
+			{
+				continue;
+			}
+			EnsurePanels(Binding);
+			--RemainingCreationBudget;
+		}
+		if (UseItemLayout)
+		{
+			ApplyItemPanelPlacement(Endpoint, Binding.Panels);
+		}
+
 		const FTeleportEfficiencySnapshot* Snapshot = IsValid(Replicator)
 			? Replicator->FindSnapshot(Binding.Domain, Binding.Frequency)
 			: nullptr;
@@ -827,14 +1399,25 @@ void UECMTeleportEfficiencySubsystem::DestroyAllPanels()
 
 void UECMTeleportEfficiencySubsystem::Tick(float DeltaTime)
 {
-	ResolveReplicator();
-	const bool Unlocked = IsCheckerFeatureUnlocked();
-	if (!Unlocked)
+	UWorld* World = GetWorld();
+	if (!IsValid(World))
+	{
+		return;
+	}
+
+	const double Now = World->GetTimeSeconds();
+	if (Now >= NextUnlockRefreshSeconds)
+	{
+		CachedCheckerFeatureUnlocked = IsCheckerFeatureUnlocked();
+		NextUnlockRefreshSeconds = Now + UnlockRefreshInterval;
+	}
+	if (!CachedCheckerFeatureUnlocked)
 	{
 		if (WasUnlocked)
 		{
 			DestroyAllPanels();
 			FrequencyWork.Empty();
+			RequestedRevisions.Empty();
 			FrequencyWorkIndex = 0;
 			if (IsValid(Replicator) && Replicator->HasAuthority()) Replicator->ClearSnapshots();
 		}
@@ -843,7 +1426,9 @@ void UECMTeleportEfficiencySubsystem::Tick(float DeltaTime)
 	}
 	WasUnlocked = true;
 
-	const double Now = GetWorld()->GetTimeSeconds();
+	// The display-only replicator is unnecessary while the feature is locked.
+	// Resolve or spawn it only after the cached unlock state becomes true.
+	ResolveReplicator();
 	if (Now >= NextRegistryRefreshSeconds)
 	{
 		RefreshRegistry();

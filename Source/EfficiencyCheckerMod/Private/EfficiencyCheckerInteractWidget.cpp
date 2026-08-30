@@ -53,6 +53,19 @@ namespace
 		Options.UseGrouping = false;
 		return FText::AsNumber(FMath::Max(0.0f, Value), &Options);
 	}
+
+	// UE 5.6 exposes no public runtime API for removing a designer-created
+	// CheckedState binding. Direct delegate access is still the supported 5.6
+	// compatibility path, but is deprecated for a future engine version.
+	PRAGMA_DISABLE_DEPRECATION_WARNINGS
+	void ClearLegacyCheckedStateBinding(UCheckBox* Check)
+	{
+		if (Check)
+		{
+			Check->CheckedStateDelegate.Unbind();
+		}
+	}
+	PRAGMA_ENABLE_DEPRECATION_WARNINGS
 }
 
 UEfficiencyCheckerInteractWidget::UEfficiencyCheckerInteractWidget(const FObjectInitializer& objectInitializer)
@@ -233,49 +246,14 @@ void UEfficiencyCheckerInteractWidget::InitializeTeleportEndpoint(UObject* Endpo
 
 	teleportEndpoint_ = Endpoint;
 	boundChecker_.Reset();
-
-	// Per-checker settings do not apply to a shared frequency summary. Disable
-	// controls whose legacy Blueprint callbacks expect an actual checker actor.
-	if (UComboBoxString* Combo = Cast<UComboBoxString>(GetWidgetFromName(TEXT("comboAutoUpdateMode"))))
-	{
-		Combo->SetIsEnabled(false);
-	}
-	if (UCheckBox* Check = Cast<UCheckBox>(GetWidgetFromName(TEXT("chkIncludeUnpowered"))))
-	{
-		Check->SetIsEnabled(false);
-	}
-	if (UCheckBox* Check = Cast<UCheckBox>(GetWidgetFromName(TEXT("chkIncludePaused"))))
-	{
-		Check->SetIsEnabled(false);
-	}
-	if (UButton* Button = Cast<UButton>(GetWidgetFromName(TEXT("btnUpdateStats"))))
-	{
-		Button->OnClicked.Clear();
-		Button->SetIsEnabled(true);
-		Button->OnClicked.AddUniqueDynamic(
-			this, &UEfficiencyCheckerInteractWidget::HandleTeleportUpdate);
-	}
-	// The legacy Blueprint delegates target an AEfficiencyCheckerBuilding and
-	// therefore receive null for a frequency panel. Replace only these two
-	// delegates in teleport mode. Note: "Ouput" is the historical asset typo.
-	if (UButton* Button = Cast<UButton>(GetWidgetFromName(TEXT("btnResetInput"))))
-	{
-		Button->OnClicked.Clear();
-		Button->OnClicked.AddUniqueDynamic(
-			this, &UEfficiencyCheckerInteractWidget::HandleTeleportResetInput);
-	}
-	if (UButton* Button = Cast<UButton>(GetWidgetFromName(TEXT("btnResetOuput"))))
-	{
-		Button->OnClicked.Clear();
-		Button->OnClicked.AddUniqueDynamic(
-			this, &UEfficiencyCheckerInteractWidget::HandleTeleportResetOutput);
-	}
+	teleportControlsInitialized_ = false;
 
 	const TWeakObjectPtr<UEfficiencyCheckerInteractWidget> WeakWidget(this);
 	GetWorld()->GetTimerManager().SetTimerForNextTick(FTimerDelegate::CreateLambda([WeakWidget]()
 	{
 		if (UEfficiencyCheckerInteractWidget* Widget = WeakWidget.Get())
 		{
+			Widget->teleportControlsInitialized_ = Widget->InitializeTeleportControls();
 			Widget->SetKeyboardFocus();
 			Widget->RefreshTeleportSnapshot();
 		}
@@ -286,29 +264,208 @@ void UEfficiencyCheckerInteractWidget::InitializeTeleportEndpoint(UObject* Endpo
 		0.5f, true);
 }
 
+bool UEfficiencyCheckerInteractWidget::InitializeTeleportControls()
+{
+	bool FoundAnyInteractiveControl = false;
+
+	// Auto-update remains a per-building option. The two machine-state filters,
+	// however, are stored on the shared frequency snapshot and apply equally to
+	// every item/fluid endpoint using that channel.
+	if (UComboBoxString* Combo = Cast<UComboBoxString>(GetWidgetFromName(TEXT("comboAutoUpdateMode"))))
+	{
+		Combo->SetIsEnabled(false);
+	}
+	int32 IncludeType = TO_EMachineStatusIncludeType(EMachineStatusIncludeType::MSIT_All);
+	if (UECMTeleportEfficiencySubsystem* Subsystem =
+		GetWorld() ? GetWorld()->GetSubsystem<UECMTeleportEfficiencySubsystem>() : nullptr)
+	{
+		FTeleportEfficiencySnapshot Snapshot;
+		if (Subsystem->TryGetEndpointSnapshot(teleportEndpoint_.Get(), Snapshot))
+		{
+			IncludeType = Snapshot.MachineStatusIncludeType;
+		}
+	}
+	if (!teleportMachineStatusPending_)
+	{
+		teleportDisplayedMachineStatusIncludeType_ = IncludeType;
+	}
+	else
+	{
+		IncludeType = teleportDisplayedMachineStatusIncludeType_;
+	}
+	teleportUpdatingControls_ = true;
+	if (UCheckBox* Check = Cast<UCheckBox>(GetWidgetFromName(TEXT("chkIncludeUnpowered"))))
+	{
+		FoundAnyInteractiveControl = true;
+		// This legacy asset has a Blueprint CheckedState binding that reads an
+		// AEfficiencyCheckerBuilding. A teleport popup has no such actor, so that
+		// binding evaluates to false every frame and visually undoes the click.
+		ClearLegacyCheckedStateBinding(Check);
+		Check->OnCheckStateChanged.Clear();
+		Check->SetIsEnabled(true);
+		Check->SetIsChecked(Has_EMachineStatusIncludeType(
+			IncludeType, EMachineStatusIncludeType::MSIT_Unpowered));
+		Check->OnCheckStateChanged.AddUniqueDynamic(
+			this, &UEfficiencyCheckerInteractWidget::HandleTeleportIncludeUnpoweredChanged);
+	}
+	if (UCheckBox* Check = Cast<UCheckBox>(GetWidgetFromName(TEXT("chkIncludePaused"))))
+	{
+		FoundAnyInteractiveControl = true;
+		ClearLegacyCheckedStateBinding(Check);
+		Check->OnCheckStateChanged.Clear();
+		Check->SetIsEnabled(true);
+		Check->SetIsChecked(Has_EMachineStatusIncludeType(
+			IncludeType, EMachineStatusIncludeType::MSIT_Paused));
+		Check->OnCheckStateChanged.AddUniqueDynamic(
+			this, &UEfficiencyCheckerInteractWidget::HandleTeleportIncludePausedChanged);
+	}
+	teleportUpdatingControls_ = false;
+	if (UButton* Button = Cast<UButton>(GetWidgetFromName(TEXT("btnUpdateStats"))))
+	{
+		FoundAnyInteractiveControl = true;
+		Button->OnClicked.Clear();
+		Button->SetIsEnabled(true);
+		Button->OnClicked.AddUniqueDynamic(
+			this, &UEfficiencyCheckerInteractWidget::HandleTeleportUpdate);
+	}
+	// The legacy Blueprint delegates target an AEfficiencyCheckerBuilding and
+	// therefore receive null for a frequency panel. Replace only these two
+	// delegates in teleport mode. Note: "Ouput" is the historical asset typo.
+	if (UButton* Button = Cast<UButton>(GetWidgetFromName(TEXT("btnResetInput"))))
+	{
+		FoundAnyInteractiveControl = true;
+		Button->OnClicked.Clear();
+		Button->SetIsEnabled(true);
+		Button->OnClicked.AddUniqueDynamic(
+			this, &UEfficiencyCheckerInteractWidget::HandleTeleportResetInput);
+	}
+	if (UButton* Button = Cast<UButton>(GetWidgetFromName(TEXT("btnResetOuput"))))
+	{
+		FoundAnyInteractiveControl = true;
+		Button->OnClicked.Clear();
+		Button->SetIsEnabled(true);
+		Button->OnClicked.AddUniqueDynamic(
+			this, &UEfficiencyCheckerInteractWidget::HandleTeleportResetOutput);
+	}
+	// One optional/missing legacy control must not cause this whole method to
+	// run every 0.5 s: repeated initialization used the previous replicated
+	// snapshot and reset otherwise valid local checkbox clicks.
+	return FoundAnyInteractiveControl;
+}
+
 void UEfficiencyCheckerInteractWidget::HandleTeleportResetInput()
 {
-	RequestTeleportRecalculation();
+	RequestTeleportRecalculation(true, false);
 }
 
 void UEfficiencyCheckerInteractWidget::HandleTeleportResetOutput()
 {
-	RequestTeleportRecalculation();
+	RequestTeleportRecalculation(false, true);
 }
 
 void UEfficiencyCheckerInteractWidget::HandleTeleportUpdate()
 {
-	RequestTeleportRecalculation();
+	RequestTeleportRecalculation(true, true);
 }
 
-void UEfficiencyCheckerInteractWidget::RequestTeleportRecalculation()
+void UEfficiencyCheckerInteractWidget::HandleTeleportIncludeUnpoweredChanged(
+	const bool IsChecked)
 {
+	ApplyTeleportMachineStatusOption(
+		EMachineStatusIncludeType::MSIT_Unpowered, IsChecked);
+}
+
+void UEfficiencyCheckerInteractWidget::HandleTeleportIncludePausedChanged(
+	const bool IsChecked)
+{
+	ApplyTeleportMachineStatusOption(
+		EMachineStatusIncludeType::MSIT_Paused, IsChecked);
+}
+
+void UEfficiencyCheckerInteractWidget::BeginTeleportPendingState(
+	const bool ResetInput,
+	const bool ResetOutput)
+{
+	teleportInputPending_ = ResetInput;
+	teleportOutputPending_ = ResetOutput;
+	teleportPendingRevision_ = 0;
+	if (UECMTeleportEfficiencySubsystem* Subsystem =
+		GetWorld() ? GetWorld()->GetSubsystem<UECMTeleportEfficiencySubsystem>() : nullptr)
+	{
+		FTeleportEfficiencySnapshot Snapshot;
+		if (Subsystem->TryGetEndpointSnapshot(teleportEndpoint_.Get(), Snapshot))
+		{
+			teleportPendingRevision_ = Snapshot.CalculationRevision;
+		}
+	}
+	teleportPendingDeadlineSeconds_ = GetWorld()
+		? GetWorld()->GetTimeSeconds() + 10.0
+		: 0.0;
+}
+
+void UEfficiencyCheckerInteractWidget::RequestTeleportRecalculation(
+	const bool ResetInput,
+	const bool ResetOutput)
+{
+	BeginTeleportPendingState(ResetInput, ResetOutput);
 	AActor* Endpoint = Cast<AActor>(teleportEndpoint_.Get());
 	UEfficiencyCheckerRCO* RCO = GetWorld() ? UEfficiencyCheckerRCO::getRCO(GetWorld()) : nullptr;
 	if (IsValid(Endpoint) && IsValid(RCO))
 	{
 		RCO->RecalculateTeleportFrequencyRPC(Endpoint);
 	}
+	RefreshTeleportSnapshot();
+}
+
+void UEfficiencyCheckerInteractWidget::ApplyTeleportMachineStatusOption(
+	const EMachineStatusIncludeType Option,
+	const bool IsChecked)
+{
+	if (teleportUpdatingControls_)
+	{
+		return;
+	}
+
+	const int32 OptionBit = TO_EMachineStatusIncludeType(Option);
+	int32 IncludeType = teleportDisplayedMachineStatusIncludeType_;
+	if (IsChecked)
+	{
+		IncludeType |= OptionBit;
+	}
+	else
+	{
+		IncludeType &= ~OptionBit;
+	}
+	teleportDisplayedMachineStatusIncludeType_ = IncludeType;
+
+	BeginTeleportPendingState(true, true);
+	teleportMachineStatusPending_ = true;
+	AActor* Endpoint = Cast<AActor>(teleportEndpoint_.Get());
+	bool RequestSent = false;
+	if (IsValid(Endpoint) && Endpoint->HasAuthority())
+	{
+		if (UECMTeleportEfficiencySubsystem* Subsystem =
+			GetWorld() ? GetWorld()->GetSubsystem<UECMTeleportEfficiencySubsystem>() : nullptr)
+		{
+			RequestSent = Subsystem->SetEndpointMachineStatusIncludeType(
+				Endpoint, IncludeType);
+		}
+	}
+	else if (UEfficiencyCheckerRCO* RCO =
+		GetWorld() ? UEfficiencyCheckerRCO::getRCO(GetWorld()) : nullptr;
+		IsValid(Endpoint) && IsValid(RCO))
+	{
+		RCO->SetTeleportMachineStatusIncludeTypeRPC(Endpoint, IncludeType);
+		RequestSent = true;
+	}
+	if (!RequestSent)
+	{
+		teleportInputPending_ = false;
+		teleportOutputPending_ = false;
+		teleportMachineStatusPending_ = false;
+		EC_LOG_Warning(TEXT("Efficiency Checker popup could not send teleport filter update"));
+	}
+	RefreshTeleportSnapshot();
 }
 
 void UEfficiencyCheckerInteractWidget::RefreshTeleportSnapshot()
@@ -318,15 +475,13 @@ void UEfficiencyCheckerInteractWidget::RefreshTeleportSnapshot()
 	{
 		return;
 	}
+	if (!teleportControlsInitialized_)
+	{
+		teleportControlsInitialized_ = InitializeTeleportControls();
+	}
 
 	UECMTeleportEfficiencySubsystem* Subsystem =
 		GetWorld()->GetSubsystem<UECMTeleportEfficiencySubsystem>();
-	FTeleportEfficiencySnapshot Snapshot;
-	if (!IsValid(Subsystem) || !Subsystem->TryGetEndpointSnapshot(Endpoint, Snapshot))
-	{
-		return;
-	}
-
 	UUserWidget* Panel = FindChildWidget<UUserWidget>(this, TEXT("Widget_ProductionInfoPanel"));
 	if (!Panel)
 	{
@@ -347,14 +502,90 @@ void UEfficiencyCheckerInteractWidget::RefreshTeleportSnapshot()
 		}
 	}
 
+	FTeleportEfficiencySnapshot Snapshot;
+	SetFrequencyText(Panel, TEXT("TextBlock_83"), FText::GetEmpty());
+	if (!IsValid(Subsystem) || !Subsystem->TryGetEndpointSnapshot(Endpoint, Snapshot))
+	{
+		// Never leave the previous endpoint/frequency values visible while the
+		// registry is rebuilding or its snapshot has just been removed.
+		const FText UnknownValue = FText::FromString(TEXT("--"));
+		SetFrequencyText(Panel, TEXT("lblInputValue"), UnknownValue);
+		SetFrequencyText(Panel, TEXT("lblThroughputValue"),
+			FText::AsCultureInvariant(TEXT("Unused in TP Box")));
+		SetFrequencyText(Panel, TEXT("lblOutputValue"), UnknownValue);
+		UMaterialInterface* Neutral = LoadObject<UMaterialInterface>(nullptr,
+			TEXT("/EfficiencyCheckerMod/Materials/MI_Round_Transparent.MI_Round_Transparent"));
+		SetFrequencyMaterial(Panel, TEXT("brdInput"), Neutral);
+		SetFrequencyMaterial(Panel, TEXT("brdThroughput"), Neutral);
+		SetFrequencyMaterial(Panel, TEXT("brdOutput"), Neutral);
+		return;
+	}
+
+	const bool HasPendingRefresh = teleportInputPending_ || teleportOutputPending_ ||
+		teleportMachineStatusPending_;
+	const bool ReceivedRequestedRevision = HasPendingRefresh &&
+		Snapshot.CalculationRevision != teleportPendingRevision_;
+	const bool PendingTimedOut = HasPendingRefresh && GetWorld() &&
+		GetWorld()->GetTimeSeconds() >= teleportPendingDeadlineSeconds_;
+	if (ReceivedRequestedRevision)
+	{
+		teleportInputPending_ = false;
+		teleportOutputPending_ = false;
+		// Several rapid clicks can produce intermediate revisions. Keep the local
+		// selection visible until the revision carrying the latest requested mask
+		// arrives, instead of snapping back to an older acknowledgement.
+		if (Snapshot.MachineStatusIncludeType ==
+			teleportDisplayedMachineStatusIncludeType_)
+		{
+			teleportMachineStatusPending_ = false;
+		}
+	}
+	if (PendingTimedOut)
+	{
+		teleportInputPending_ = false;
+		teleportOutputPending_ = false;
+		teleportMachineStatusPending_ = false;
+	}
+
+	// Do not overwrite a click with the previous replicated state while its RPC
+	// is in flight. Once the revised snapshot arrives, both controls converge to
+	// the channel-wide authoritative setting on every client.
+	if (!teleportMachineStatusPending_)
+	{
+		teleportDisplayedMachineStatusIncludeType_ =
+			Snapshot.MachineStatusIncludeType;
+		teleportUpdatingControls_ = true;
+		if (UCheckBox* Check =
+			Cast<UCheckBox>(GetWidgetFromName(TEXT("chkIncludeUnpowered"))))
+		{
+			Check->SetIsChecked(Has_EMachineStatusIncludeType(
+				Snapshot.MachineStatusIncludeType,
+				EMachineStatusIncludeType::MSIT_Unpowered));
+		}
+		if (UCheckBox* Check =
+			Cast<UCheckBox>(GetWidgetFromName(TEXT("chkIncludePaused"))))
+		{
+			Check->SetIsChecked(Has_EMachineStatusIncludeType(
+				Snapshot.MachineStatusIncludeType,
+				EMachineStatusIncludeType::MSIT_Paused));
+		}
+		teleportUpdatingControls_ = false;
+	}
+
 	const bool IsFluid = Snapshot.ResourceForm != EResourceForm::RF_SOLID;
 	const FText Unit = FText::FromString(IsFluid ? TEXT("m\u00B3/min") : TEXT("items/min"));
 	SetFrequencyText(Panel, TEXT("TextBlock_79"), Unit);
-	SetFrequencyText(Panel, TEXT("TextBlock_83"), Unit);
 	SetFrequencyText(Panel, TEXT("TextBlock_87"), Unit);
-	SetFrequencyText(Panel, TEXT("lblInputValue"), FrequencyRateText(Snapshot.InjectedInput));
-	SetFrequencyText(Panel, TEXT("lblThroughputValue"), FrequencyRateText(Snapshot.LimitedThroughput));
-	SetFrequencyText(Panel, TEXT("lblOutputValue"), FrequencyRateText(Snapshot.RequiredOutput));
+	SetFrequencyText(Panel, TEXT("lblInputValue"), teleportInputPending_
+		? FText::FromString(TEXT("..."))
+		: FrequencyRateText(Snapshot.InjectedInput));
+	// Transfer capacity is not a meaningful setting for a shared TP box. Keep
+	// the familiar row but state explicitly why it has no numerical value here.
+	SetFrequencyText(Panel, TEXT("lblThroughputValue"),
+		FText::AsCultureInvariant(TEXT("Unused in TP Box")));
+	SetFrequencyText(Panel, TEXT("lblOutputValue"), teleportOutputPending_
+		? FText::FromString(TEXT("..."))
+		: FrequencyRateText(Snapshot.RequiredOutput));
 
 	UMaterialInterface* Green = LoadObject<UMaterialInterface>(nullptr,
 		TEXT("/EfficiencyCheckerMod/Materials/MI_Round_Green.MI_Round_Green"));
@@ -365,10 +596,9 @@ void UEfficiencyCheckerInteractWidget::RefreshTeleportSnapshot()
 	constexpr float Tolerance = 0.01f;
 	const bool HasDemand = !Snapshot.Overflow && Snapshot.RequiredOutput > Tolerance;
 	const bool InputOk = Snapshot.InjectedInput + Tolerance >= Snapshot.RequiredOutput;
-	const bool LimitOk = Snapshot.LimitedThroughput + Tolerance >= Snapshot.RequiredOutput;
 	SetFrequencyMaterial(Panel, TEXT("brdInput"), HasDemand ? (InputOk ? Green : Red) : Neutral);
-	SetFrequencyMaterial(Panel, TEXT("brdThroughput"), HasDemand ? (LimitOk ? Green : Red) : Neutral);
-	SetFrequencyMaterial(Panel, TEXT("brdOutput"), HasDemand ? (InputOk && LimitOk ? Green : Red) : Neutral);
+	SetFrequencyMaterial(Panel, TEXT("brdThroughput"), Neutral);
+	SetFrequencyMaterial(Panel, TEXT("brdOutput"), HasDemand ? (InputOk ? Green : Red) : Neutral);
 }
 
 void UEfficiencyCheckerInteractWidget::InitializeNativeControls(AEfficiencyCheckerBuilding* checker)

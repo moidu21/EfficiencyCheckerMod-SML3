@@ -8,7 +8,9 @@
 #include "FGTrain.h"
 #include "FGTrainStationIdentifier.h"
 #include "Buildables/FGBuildable.h"
+#include "Buildables/FGBuildableAttachmentSplitter.h"
 #include "Buildables/FGBuildableConveyorAttachment.h"
+#include "Buildables/FGBuildableConveyorBase.h"
 #include "Buildables/FGBuildableConveyorBelt.h"
 #include "Buildables/FGBuildableDockingStation.h"
 #include "Buildables/FGBuildableDroneStation.h"
@@ -81,6 +83,11 @@ namespace
 {
 	constexpr float PipeEndpointSearchTolerance = 5.0f;
 	constexpr float PipeEndpointCellSize = 10.0f;
+	// Branch depth, not conveyor length: linear belts and lifts are handled by the
+	// iterative part of the walker. Large balancer trees can nevertheless exceed
+	// the legacy value of 100, so keep a generous cycle-safety ceiling and let the
+	// existing actor/item visited sets and wall-clock timeout do the normal stop.
+	constexpr int32 MaximumTraversalDepth = 512;
 
 	struct FPipeEndpointSpatialCache
 	{
@@ -90,6 +97,160 @@ namespace
 	};
 
 	FPipeEndpointSpatialCache PipeEndpointSpatialCache;
+
+	bool IsBlockedSplitterOutput(UFGFactoryConnectionComponent* output)
+	{
+		if (!IsValid(output) || !output->IsConnected())
+		{
+			return true;
+		}
+
+		UFGFactoryConnectionComponent* remote = output->GetConnection();
+		AFGBuildableConveyorBase* conveyor = IsValid(remote)
+			? Cast<AFGBuildableConveyorBase>(remote->GetOwner())
+			: nullptr;
+		if (!IsValid(conveyor))
+		{
+			return false;
+		}
+
+		// Conveyor chains own their items instead of the individual belt/lift
+		// segments. Reading the first segment therefore often reports free space
+		// even when the complete branch is backed up. Query the chain itself when
+		// available, which is also what the factory simulation uses for insertion.
+		const AFGConveyorChainActor* ConveyorChain = conveyor->GetConveyorChainActor();
+		const float AvailableInputSpace = IsValid(ConveyorChain)
+			? ConveyorChain->GetCachedAvailableSpace_Threadsafe()
+			: conveyor->GetCachedAvailableSpace_Threadsafe();
+		const bool CannotAcceptItem =
+			FMath::IsFinite(AvailableInputSpace) &&
+			AvailableInputSpace <= AFGBuildableConveyorBase::ITEM_SPACING + KINDA_SMALL_NUMBER;
+		return conveyor->IsStalled() || CannotAcceptItem;
+	}
+
+	float GetSmartSplitterBranchShare(
+		ACommonInfoSubsystem* commonInfoSubsystem,
+		AFGBuildableSplitterSmart* smartSplitter,
+		const std::map<UFGFactoryConnectionComponent*, FComponentFilter>& outputComponents,
+		UFGFactoryConnectionComponent* currentOutput,
+		const TSubclassOf<UFGItemDescriptor>& item)
+	{
+		if (!IsValid(commonInfoSubsystem) || !IsValid(smartSplitter) || !IsValid(currentOutput) || !item)
+		{
+			return 0.0f;
+		}
+
+		std::map<int32, UFGFactoryConnectionComponent*> outputsByIndex;
+		for (const auto& outputEntry : outputComponents)
+		{
+			const int32 outputIndex =
+				UMarcioCommonLibsUtils::getIndexFromName(outputEntry.first->GetName()) - 1;
+			if (outputIndex >= 0)
+			{
+				outputsByIndex[outputIndex] = outputEntry.first;
+			}
+		}
+
+		TSet<int32> exactOutputs;
+		TSet<int32> wildcardOutputs;
+		TSet<int32> anyUndefinedOutputs;
+		TSet<int32> overflowOutputs;
+		for (const FSplitterSortRule& rule : smartSplitter->GetSortRules())
+		{
+			if (!rule.ItemClass || outputsByIndex.find(rule.OutputIndex) == outputsByIndex.end())
+			{
+				continue;
+			}
+
+			if (rule.ItemClass == item)
+			{
+				exactOutputs.Add(rule.OutputIndex);
+			}
+			else if (commonInfoSubsystem->wildCardItemDescriptors.Contains(rule.ItemClass))
+			{
+				wildcardOutputs.Add(rule.OutputIndex);
+			}
+			else if (commonInfoSubsystem->anyUndefinedItemDescriptors.Contains(rule.ItemClass))
+			{
+				anyUndefinedOutputs.Add(rule.OutputIndex);
+			}
+			else if (commonInfoSubsystem->overflowItemDescriptors.Contains(rule.ItemClass))
+			{
+				overflowOutputs.Add(rule.OutputIndex);
+			}
+		}
+
+		// The game excludes wildcard/undefined outputs when an explicit rule exists
+		// for the item. Overflow is only selected when every primary destination is
+		// unavailable, so a stalled branch no longer consumes a share of the input.
+		TSet<int32> primaryOutputs = exactOutputs;
+		if (primaryOutputs.IsEmpty())
+		{
+			primaryOutputs.Append(wildcardOutputs);
+			primaryOutputs.Append(anyUndefinedOutputs);
+		}
+
+		auto GetActiveOutputs = [&outputsByIndex, currentOutput](const TSet<int32>& candidates)
+		{
+			TSet<int32> activeOutputs;
+			for (const int32 outputIndex : candidates)
+			{
+				const auto outputIt = outputsByIndex.find(outputIndex);
+				if (outputIt != outputsByIndex.end() &&
+					(outputIt->second == currentOutput || !IsBlockedSplitterOutput(outputIt->second)))
+				{
+					activeOutputs.Add(outputIndex);
+				}
+			}
+			return activeOutputs;
+		};
+
+		TSet<int32> activeOutputs = GetActiveOutputs(primaryOutputs);
+		if (activeOutputs.IsEmpty())
+		{
+			activeOutputs = GetActiveOutputs(overflowOutputs);
+		}
+		if (activeOutputs.IsEmpty())
+		{
+			return 0.0f;
+		}
+
+		const int32 currentOutputIndex =
+			UMarcioCommonLibsUtils::getIndexFromName(currentOutput->GetName()) - 1;
+		return activeOutputs.Contains(currentOutputIndex)
+			? 1.0f / static_cast<float>(activeOutputs.Num())
+			: 0.0f;
+	}
+
+	UFGFactoryConnectionComponent* ResolveLocalOutput(
+		const std::map<UFGFactoryConnectionComponent*, FComponentFilter>& outputComponents,
+		UFGConnectionComponent* traversalConnector)
+	{
+		auto* factoryConnector = Cast<UFGFactoryConnectionComponent>(traversalConnector);
+		if (!IsValid(factoryConnector))
+		{
+			return nullptr;
+		}
+
+		if (outputComponents.find(factoryConnector) != outputComponents.end())
+		{
+			return factoryConnector;
+		}
+
+		// Modded conveyor chains can leave the traversal on the remote half of
+		// the connection. Resolve it back to the splitter output before applying
+		// filters or branch shares; otherwise operator[] creates an unrestricted
+		// phantom output and a Smart Splitter can report a zero share.
+		for (const auto& outputEntry : outputComponents)
+		{
+			if (outputEntry.first->GetConnection() == factoryConnector)
+			{
+				return outputEntry.first;
+			}
+		}
+
+		return nullptr;
+	}
 
 	FIntVector GetPipeEndpointCell(const FVector& location)
 	{
@@ -330,6 +491,21 @@ UFGPipeConnectionComponent* resolvePipeConnection(UFGPipeConnectionComponent* co
 	return nullptr;
 }
 
+// Teleport endpoints are a hard graph boundary: only a connection registered by
+// the fluid simulation is allowed to enter/leave the virtual frequency. Using
+// the geometric recovery here can keep a dismantled pipe visible to the checker
+// for several refreshes after the game has already disconnected it.
+UFGPipeConnectionComponent* resolveDirectPipeConnection(UFGPipeConnectionComponent* component)
+{
+	if (!IsValid(component) || !component->IsConnected())
+	{
+		return nullptr;
+	}
+
+	UFGPipeConnectionComponent* directConnection = component->GetPipeConnection();
+	return IsValid(directConnection) ? directConnection : nullptr;
+}
+
 inline void applyDiscounts(const FString& indent, const MAP_ITEM_FLOAT& itemsToDiscount, MAP_ITEM_FLOAT& itemAmountMap, EResourceForm form)
 {
 	for (const auto& entry : itemsToDiscount)
@@ -407,7 +583,7 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 
 		const auto fullClassName = GetPathNameSafe(owner->GetClass());
 
-		if (collectSettings.GetLevel() > 100)
+		if (collectSettings.GetLevel() > MaximumTraversalDepth)
 		{
 			EC_LOG_Error_Condition(
 				FUNCTIONSTR TEXT(": level is too deep: "),
@@ -657,13 +833,19 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 
 			if (buildable)
 			{
+				UFGFactoryConnectionComponent* LocalOutput = ResolveLocalOutput(
+					outputComponents, collectSettings.GetConnector());
+
 				// Update filter
-				collectSettings.SetCurrentFilter(
-					FComponentFilter::combineFilters(
-						collectSettings.GetCurrentFilter(),
-						outputComponents[Cast<UFGFactoryConnectionComponent>(collectSettings.GetConnector())]
-						)
-					);
+				if (LocalOutput)
+				{
+					collectSettings.SetCurrentFilter(
+						FComponentFilter::combineFilters(
+							collectSettings.GetCurrentFilter(),
+							outputComponents.at(LocalOutput)
+							)
+						);
+				}
 
 				if (!isItemTeleportReceiver && inputComponents.size() == 1 && outputComponents.size() == 1)
 				{
@@ -692,16 +874,22 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 				}
 				else
 				{
-					struct FTeleportBranchResult
+					struct FInputBranchResult
 					{
 						MAP_ITEM_FLOAT InjectedInput;
+						MAP_ACTOR_ITEM_FLOAT ProducerRates;
 						float Capacity = 0.0f;
 						TSet<AActor*> Actors;
 						FVector SinkLocation = FVector::ZeroVector;
 					};
 
-					TArray<FTeleportBranchResult> teleportBranches;
-					const MAP_ACTOR_ITEM teleportBaseSeenActors = collectSettings.GetSeenActors();
+					TArray<FInputBranchResult> inputBranches;
+					const MAP_ACTOR_ITEM branchBaseSeenActors = collectSettings.GetSeenActors();
+					// Analyse every fan-in independently. Sharing SeenActors while walking
+					// merger inputs makes a reconverged second branch stop at the shared
+					// actor but retain its initial belt limit, which double-counts capacity.
+					const bool analyseIndependentBranches =
+						isItemTeleportReceiver || inputComponents.size() > 1;
 					bool firstConnection = true;
 					float limitedThroughput = 0.0f;
 
@@ -747,13 +935,13 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 						tempCollectSettings.SetLevel(collectSettings.GetLevel() + 1, true);
 						tempCollectSettings.SetCurrentFilter(FComponentFilter::combineFilters(collectSettings.GetCurrentFilter(), connectionEntry.second), true);
 
-						if (isItemTeleportReceiver)
+						if (analyseIndependentBranches)
 						{
-							// Branches are analysed independently first. They are grouped again
-							// below when their upstream actor sets overlap, which prevents a miner
-							// shared through a splitter from being counted more than once.
+							// Branches are grouped again below when their upstream actor sets
+							// overlap. This covers physical mergers as well as TeleportItem fan-in.
 							tempCollectSettings.SetInjectedInput(MAP_ITEM_FLOAT(), true);
-							tempCollectSettings.SetSeenActors(teleportBaseSeenActors, true);
+							tempCollectSettings.SetProducerRates(MAP_ACTOR_ITEM_FLOAT(), true);
+							tempCollectSettings.SetSeenActors(branchBaseSeenActors, true);
 						}
 
 						collectInput(commonInfoSubsystem, tempCollectSettings);
@@ -763,10 +951,11 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 							return;
 						}
 
-						if (isItemTeleportReceiver)
+						if (analyseIndependentBranches)
 						{
-							FTeleportBranchResult& branch = teleportBranches.AddDefaulted_GetRef();
+							FInputBranchResult& branch = inputBranches.AddDefaulted_GetRef();
 							branch.InjectedInput = tempCollectSettings.GetInjectedInput();
+							branch.ProducerRates = tempCollectSettings.GetProducerRates();
 							branch.Capacity = tempCollectSettings.GetLimitedThroughput();
 							if (!FMath::IsFinite(branch.Capacity) || branch.Capacity >= TNumericLimits<float>::Max() / 2.0f)
 							{
@@ -780,7 +969,7 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 
 							for (const auto& seenEntry : tempCollectSettings.GetSeenActors())
 							{
-								if (teleportBaseSeenActors.find(seenEntry.first) == teleportBaseSeenActors.end())
+								if (branchBaseSeenActors.find(seenEntry.first) == branchBaseSeenActors.end())
 								{
 									branch.Actors.Add(seenEntry.first);
 								}
@@ -797,13 +986,13 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 						}
 					}
 
-					if (isItemTeleportReceiver)
+					if (analyseIndependentBranches)
 					{
 						// Union branches that visited at least one common physical actor. A
 						// disjoint emitter remains its own cluster and is simply added.
 						TArray<int32> parents;
 						TMap<AActor*, int32> firstBranchByActor;
-						for (int32 branchIndex = 0; branchIndex < teleportBranches.Num(); ++branchIndex)
+						for (int32 branchIndex = 0; branchIndex < inputBranches.Num(); ++branchIndex)
 						{
 							parents.Add(branchIndex);
 						}
@@ -824,9 +1013,9 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 							return root;
 						};
 
-						for (int32 branchIndex = 0; branchIndex < teleportBranches.Num(); ++branchIndex)
+						for (int32 branchIndex = 0; branchIndex < inputBranches.Num(); ++branchIndex)
 						{
-							for (AActor* actor : teleportBranches[branchIndex].Actors)
+							for (AActor* actor : inputBranches[branchIndex].Actors)
 							{
 								if (int32* otherBranch = firstBranchByActor.Find(actor))
 								{
@@ -844,9 +1033,11 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 							}
 						}
 
-						struct FTeleportBranchCluster
+						struct FInputBranchCluster
 						{
 							MAP_ITEM_FLOAT Sources;
+							MAP_ACTOR_ITEM_FLOAT ProducerNominalRates;
+							MAP_ACTOR_ITEM_FLOAT ProducerContributions;
 							float DownstreamCapacity = 0.0f;
 							TSet<AActor*> CommonActors;
 							TSet<AActor*> AllActors;
@@ -854,11 +1045,11 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 							int32 BranchCount = 0;
 						};
 
-						TMap<int32, FTeleportBranchCluster> clusters;
-						for (int32 branchIndex = 0; branchIndex < teleportBranches.Num(); ++branchIndex)
+						TMap<int32, FInputBranchCluster> clusters;
+						for (int32 branchIndex = 0; branchIndex < inputBranches.Num(); ++branchIndex)
 						{
-							FTeleportBranchResult& branch = teleportBranches[branchIndex];
-							FTeleportBranchCluster& cluster = clusters.FindOrAdd(findRoot(branchIndex));
+							FInputBranchResult& branch = inputBranches[branchIndex];
+							FInputBranchCluster& cluster = clusters.FindOrAdd(findRoot(branchIndex));
 							if (cluster.BranchCount == 0)
 							{
 								cluster.CommonActors = branch.Actors;
@@ -877,20 +1068,75 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 								float& sourceAmount = cluster.Sources[injectedEntry.first];
 								sourceAmount = FMath::Max(sourceAmount, FMath::Max(0.0f, injectedEntry.second));
 							}
+
+							// Preserve producer identity while converting this branch's final
+							// item total into per-producer contributions. Contributions from
+							// multiple paths are added later and capped at the producer's
+							// nominal rate, so two halves recombine to 100% while a primary and
+							// an overflow path can never count the same machine twice.
+							MAP_ITEM_FLOAT branchNominalTotals;
+							for (const auto& producerEntry : branch.ProducerRates)
+							{
+								for (const auto& itemEntry : producerEntry.second)
+								{
+									const float nominalRate = FMath::Max(0.0f, itemEntry.second);
+									branchNominalTotals[itemEntry.first] += nominalRate;
+									float& clusterNominal = cluster.ProducerNominalRates[producerEntry.first][itemEntry.first];
+									clusterNominal = FMath::Max(clusterNominal, nominalRate);
+								}
+							}
+							for (const auto& producerEntry : branch.ProducerRates)
+							{
+								for (const auto& itemEntry : producerEntry.second)
+								{
+									const float nominalTotal = branchNominalTotals[itemEntry.first];
+									const auto injectedIt = branch.InjectedInput.find(itemEntry.first);
+									const float branchItemRate = injectedIt != branch.InjectedInput.end()
+										? FMath::Max(0.0f, injectedIt->second) : 0.0f;
+									const float branchShare = nominalTotal > UE_KINDA_SMALL_NUMBER
+										? FMath::Clamp(branchItemRate / nominalTotal, 0.0f, 1.0f) : 0.0f;
+									cluster.ProducerContributions[producerEntry.first][itemEntry.first] +=
+										FMath::Max(0.0f, itemEntry.second) * branchShare;
+								}
+							}
 						}
 
 						limitedThroughput = 0.0f;
 						for (auto& clusterEntry : clusters)
 						{
-							FTeleportBranchCluster& cluster = clusterEntry.Value;
+							FInputBranchCluster& cluster = clusterEntry.Value;
+							if (!cluster.ProducerNominalRates.empty())
+							{
+								cluster.Sources.clear();
+								for (const auto& producerEntry : cluster.ProducerNominalRates)
+								{
+									for (const auto& itemEntry : producerEntry.second)
+									{
+										const float nominalRate = FMath::Max(0.0f, itemEntry.second);
+										const auto contributionProducerIt = cluster.ProducerContributions.find(producerEntry.first);
+										float contribution = 0.0f;
+										if (contributionProducerIt != cluster.ProducerContributions.end())
+										{
+											const auto contributionItemIt = contributionProducerIt->second.find(itemEntry.first);
+											if (contributionItemIt != contributionProducerIt->second.end())
+											{
+												contribution = contributionItemIt->second;
+											}
+										}
+										cluster.Sources[itemEntry.first] += FMath::Min(nominalRate, FMath::Max(0.0f, contribution));
+										float& parentNominal = collectSettings.GetProducerRates()[producerEntry.first][itemEntry.first];
+										parentNominal = FMath::Max(parentNominal, nominalRate);
+									}
+								}
+							}
 							float clusterCapacity = cluster.DownstreamCapacity;
 
 							// Select the closest common splitter-like actor and crawl once from
-							// its downstream port. This gives the real shared upstream bottleneck
+							// its upstream side. This gives the real shared upstream bottleneck
 							// (including mergers and parallel belts) without duplicating it for
 							// every emitter branch.
 							AFGBuildable* commonDivergence = nullptr;
-							UFGFactoryConnectionComponent* divergenceOutput = nullptr;
+							UFGFactoryConnectionComponent* divergenceInput = nullptr;
 							float closestDistanceSquared = TNumericLimits<float>::Max();
 							const FVector averageSinkLocation = cluster.BranchCount > 0
 								? cluster.SinkLocationSum / static_cast<float>(cluster.BranchCount)
@@ -906,7 +1152,11 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 
 								std::map<UFGFactoryConnectionComponent*, FComponentFilter> candidateInputs, candidateOutputs;
 								getFactoryConnectionComponents(candidate, candidateInputs, candidateOutputs);
-								if (candidateInputs.empty() || candidateOutputs.size() < 2)
+								const bool IsDistributionNode =
+									Cast<AFGBuildableConveyorAttachment>(candidate) != nullptr ||
+									Cast<AFGBuildableStorage>(candidate) != nullptr ||
+									commonInfoSubsystem->IsModularLoadBalancer(candidate);
+								if (!IsDistributionNode || candidateInputs.empty() || candidateOutputs.size() < 2)
 								{
 									continue;
 								}
@@ -914,12 +1164,12 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 								const float distanceSquared = FVector::DistSquared(candidate->GetActorLocation(), averageSinkLocation);
 								if (distanceSquared < closestDistanceSquared)
 								{
-									for (const auto& outputEntry : candidateOutputs)
+									for (const auto& inputEntry : candidateInputs)
 									{
-										if (outputEntry.first->IsConnected())
+										if (inputEntry.first->IsConnected())
 										{
 											commonDivergence = candidate;
-											divergenceOutput = outputEntry.first;
+											divergenceInput = inputEntry.first;
 											closestDistanceSquared = distanceSquared;
 											break;
 										}
@@ -927,12 +1177,16 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 								}
 							}
 
-							if (commonDivergence && divergenceOutput && cluster.BranchCount > 1)
+							if (commonDivergence && divergenceInput && cluster.BranchCount > 1)
 							{
 								CollectSettings upstreamCollectSettings(collectSettings);
-								upstreamCollectSettings.SetConnector(divergenceOutput, true);
+								// Start on the remote side of the divergence input. Entering through
+								// one of its outputs would apply that output's splitter share again,
+								// undercounting a reconverged network (for example 780 -> 2x480 ->
+								// merger) as a single 390 branch.
+								upstreamCollectSettings.SetConnector(divergenceInput->GetConnection(), true);
 								upstreamCollectSettings.SetInjectedInput(MAP_ITEM_FLOAT(), true);
-								upstreamCollectSettings.SetSeenActors(teleportBaseSeenActors, true);
+								upstreamCollectSettings.SetSeenActors(branchBaseSeenActors, true);
 								upstreamCollectSettings.SetLimitedThroughput(TNumericLimits<float>::Max(), true);
 								upstreamCollectSettings.SetIndent(collectSettings.GetIndent() + TEXT("        "), true);
 								upstreamCollectSettings.SetLevel(collectSettings.GetLevel() + 1, true);
@@ -943,19 +1197,28 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 								{
 									clusterCapacity = FMath::Min(clusterCapacity, FMath::Max(0.0f, upstreamCapacity));
 								}
+								if (cluster.ProducerNominalRates.empty() && !upstreamCollectSettings.GetInjectedInput().empty())
+								{
+									// Both downstream branches see the same producers after a split.
+									// Use the single upstream crawl so those producers are neither
+									// duplicated nor reduced by a per-output allocation twice.
+									cluster.Sources = upstreamCollectSettings.GetInjectedInput();
+								}
+								for (const auto& seenEntry : upstreamCollectSettings.GetSeenActors())
+								{
+									if (branchBaseSeenActors.find(seenEntry.first) == branchBaseSeenActors.end())
+									{
+										cluster.AllActors.Add(seenEntry.first);
+									}
+								}
 							}
 
-							float clusterInput = 0.0f;
 							for (const auto& sourceEntry : cluster.Sources)
 							{
-								clusterInput += sourceEntry.second;
-							}
-							const float clusterScale = clusterInput > UE_KINDA_SMALL_NUMBER
-								? FMath::Min(1.0f, clusterCapacity / clusterInput)
-								: 1.0f;
-							for (const auto& sourceEntry : cluster.Sources)
-							{
-								collectSettings.GetInjectedInput()[sourceEntry.first] += sourceEntry.second * clusterScale;
+								// Injected input is producer rate; throughput is reported separately.
+								// Clamping the former to the latter made both panel fields identical
+								// whenever a belt was the bottleneck.
+								collectSettings.GetInjectedInput()[sourceEntry.first] += FMath::Max(0.0f, sourceEntry.second);
 							}
 
 							limitedThroughput += clusterCapacity;
@@ -967,6 +1230,81 @@ void AEfficiencyCheckerLogic2::collectInput(ACommonInfoSubsystem* commonInfoSubs
 					}
 
 					collectSettings.SetLimitedThroughput(FMath::Min(collectSettings.GetLimitedThroughput(), limitedThroughput));
+
+					// A standard splitter distributes items round-robin over the outputs
+					// that can currently accept them. The generic checker logic below
+					// subtracts the complete demand of every sibling branch, which can
+					// incorrectly reduce the teleporter branch to zero (30 -> 15/15 was
+					// reported as 0). Model the splitter directly instead. A conveyor
+					// whose input cannot accept another item is excluded, matching the
+					// splitter's skip-blocked-output behaviour even for chained belts.
+					const bool IsStandardSplitter =
+						Cast<AFGBuildableAttachmentSplitter>(buildable) != nullptr &&
+						Cast<AFGBuildableSplitterSmart>(buildable) == nullptr;
+					AFGBuildableSplitterSmart* SmartSplitter =
+						Cast<AFGBuildableSplitterSmart>(buildable);
+					if (IsStandardSplitter || IsValid(SmartSplitter))
+					{
+						auto* CurrentOutput = LocalOutput;
+						if (IsStandardSplitter)
+						{
+							int32 ActiveOutputCount = 0;
+							bool CurrentOutputIsActive = false;
+							for (const auto& OutputEntry : outputComponents)
+							{
+								// The belt leading to the endpoint can legitimately look full or
+								// stalled between two teleport absorption cycles. It is the branch
+								// currently being measured, so never discard it from the splitter
+								// allocation. Stall/fullness is only used to remove sibling outputs.
+								if (OutputEntry.first != CurrentOutput &&
+									IsBlockedSplitterOutput(OutputEntry.first))
+								{
+									continue;
+								}
+								++ActiveOutputCount;
+								CurrentOutputIsActive |= OutputEntry.first == CurrentOutput;
+							}
+
+							if (!CurrentOutputIsActive || ActiveOutputCount <= 0)
+							{
+								for (auto& InjectedEntry : collectSettings.GetInjectedInput())
+								{
+									InjectedEntry.second = 0.0f;
+								}
+								collectSettings.SetLimitedThroughput(0.0f);
+							}
+							else if (ActiveOutputCount > 1)
+							{
+								const float BranchShare = 1.0f / static_cast<float>(ActiveOutputCount);
+								for (auto& InjectedEntry : collectSettings.GetInjectedInput())
+								{
+									InjectedEntry.second *= BranchShare;
+								}
+								collectSettings.SetLimitedThroughput(
+									collectSettings.GetLimitedThroughput() * BranchShare);
+							}
+						}
+						else
+						{
+							float MaximumBranchShare = 0.0f;
+							for (auto& InjectedEntry : collectSettings.GetInjectedInput())
+							{
+								const float BranchShare = GetSmartSplitterBranchShare(
+									commonInfoSubsystem,
+									SmartSplitter,
+									outputComponents,
+									CurrentOutput,
+									InjectedEntry.first);
+								InjectedEntry.second *= BranchShare;
+								MaximumBranchShare = FMath::Max(MaximumBranchShare, BranchShare);
+							}
+							collectSettings.SetLimitedThroughput(
+								collectSettings.GetLimitedThroughput() * MaximumBranchShare);
+						}
+
+						collectSettings.GetConnected().Add(buildable);
+						return;
+					}
 
 					for (const auto& connectionEntry : outputComponents)
 					{
@@ -1371,7 +1709,7 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 
 		const auto fullClassName = GetPathNameSafe(owner->GetClass());
 
-		if (collectSettings.GetLevel() > 100)
+		if (collectSettings.GetLevel() > MaximumTraversalDepth)
 		{
 			EC_LOG_Error_Condition(
 				FUNCTIONSTR TEXT(": level is too deep: "),
@@ -1663,6 +2001,17 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 				}
 				else
 				{
+					struct FOutputBranchResult
+					{
+						MAP_ITEM_FLOAT RequiredOutput;
+						float Capacity = 0.0f;
+						TSet<AActor*> Actors;
+						FVector SourceLocation = FVector::ZeroVector;
+					};
+
+					TArray<FOutputBranchResult> outputBranches;
+					const MAP_ACTOR_ITEM branchBaseSeenActors = collectSettings.GetSeenActors();
+					const bool analyseIndependentBranches = outputComponents.size() > 1;
 					bool firstConnection = true;
 					float limitedThroughput = 0;
 
@@ -1696,6 +2045,11 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 						tempCollectSettings.SetIndent(collectSettings.GetIndent() + TEXT("        "), true);
 						tempCollectSettings.SetLevel(collectSettings.GetLevel() + 1, true);
 						tempCollectSettings.SetCurrentFilter(FComponentFilter::combineFilters(collectSettings.GetCurrentFilter(), connectionEntry.second), true);
+						if (analyseIndependentBranches)
+						{
+							tempCollectSettings.SetRequiredOutput(MAP_ITEM_FLOAT(), true);
+							tempCollectSettings.SetSeenActors(branchBaseSeenActors, true);
+						}
 
 						collectOutput(commonInfoSubsystem, tempCollectSettings);
 
@@ -1704,7 +2058,29 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 							return;
 						}
 
-						if (firstConnection)
+						if (analyseIndependentBranches)
+						{
+							FOutputBranchResult& branch = outputBranches.AddDefaulted_GetRef();
+							branch.RequiredOutput = tempCollectSettings.GetRequiredOutput();
+							branch.Capacity = tempCollectSettings.GetLimitedThroughput();
+							if (!FMath::IsFinite(branch.Capacity) || branch.Capacity >= TNumericLimits<float>::Max() / 2.0f)
+							{
+								branch.Capacity = FMath::Max(0.0f, tempCollectSettings.GetRequiredOutputTotal());
+							}
+							else
+							{
+								branch.Capacity = FMath::Max(0.0f, branch.Capacity);
+							}
+							branch.SourceLocation = connection->GetOwner()->GetActorLocation();
+							for (const auto& seenEntry : tempCollectSettings.GetSeenActors())
+							{
+								if (branchBaseSeenActors.find(seenEntry.first) == branchBaseSeenActors.end())
+								{
+									branch.Actors.Add(seenEntry.first);
+								}
+							}
+						}
+						else if (firstConnection)
 						{
 							limitedThroughput = tempCollectSettings.GetLimitedThroughput();
 							firstConnection = false;
@@ -1712,6 +2088,145 @@ void AEfficiencyCheckerLogic2::collectOutput(ACommonInfoSubsystem* commonInfoSub
 						else
 						{
 							limitedThroughput += tempCollectSettings.GetLimitedThroughput();
+						}
+					}
+
+					if (analyseIndependentBranches)
+					{
+						TArray<int32> parents;
+						TMap<AActor*, int32> firstBranchByActor;
+						for (int32 branchIndex = 0; branchIndex < outputBranches.Num(); ++branchIndex)
+						{
+							parents.Add(branchIndex);
+						}
+						const auto findRoot = [&parents](int32 index)
+						{
+							int32 root = index;
+							while (parents[root] != root) root = parents[root];
+							while (parents[index] != index)
+							{
+								const int32 next = parents[index];
+								parents[index] = root;
+								index = next;
+							}
+							return root;
+						};
+
+						for (int32 branchIndex = 0; branchIndex < outputBranches.Num(); ++branchIndex)
+						{
+							for (AActor* actor : outputBranches[branchIndex].Actors)
+							{
+								if (int32* otherBranch = firstBranchByActor.Find(actor))
+								{
+									const int32 rootA = findRoot(branchIndex);
+									const int32 rootB = findRoot(*otherBranch);
+									if (rootA != rootB) parents[rootA] = rootB;
+								}
+								else
+								{
+									firstBranchByActor.Add(actor, branchIndex);
+								}
+							}
+						}
+
+						struct FOutputBranchCluster
+						{
+							MAP_ITEM_FLOAT Sinks;
+							float UpstreamCapacity = 0.0f;
+							TSet<AActor*> CommonActors;
+							TSet<AActor*> AllActors;
+							FVector SourceLocationSum = FVector::ZeroVector;
+							int32 BranchCount = 0;
+						};
+						TMap<int32, FOutputBranchCluster> clusters;
+						for (int32 branchIndex = 0; branchIndex < outputBranches.Num(); ++branchIndex)
+						{
+							FOutputBranchResult& branch = outputBranches[branchIndex];
+							FOutputBranchCluster& cluster = clusters.FindOrAdd(findRoot(branchIndex));
+							cluster.CommonActors = cluster.BranchCount == 0
+								? branch.Actors : cluster.CommonActors.Intersect(branch.Actors);
+							cluster.AllActors.Append(branch.Actors);
+							cluster.UpstreamCapacity += branch.Capacity;
+							cluster.SourceLocationSum += branch.SourceLocation;
+							cluster.BranchCount++;
+							for (const auto& requiredEntry : branch.RequiredOutput)
+							{
+								float& sinkAmount = cluster.Sinks[requiredEntry.first];
+								sinkAmount = FMath::Max(sinkAmount, FMath::Max(0.0f, requiredEntry.second));
+							}
+						}
+
+						limitedThroughput = 0.0f;
+						for (auto& clusterEntry : clusters)
+						{
+							FOutputBranchCluster& cluster = clusterEntry.Value;
+							float clusterCapacity = cluster.UpstreamCapacity;
+							AFGBuildable* commonConvergence = nullptr;
+							UFGFactoryConnectionComponent* convergenceOutput = nullptr;
+							float closestDistanceSquared = TNumericLimits<float>::Max();
+							const FVector averageSourceLocation = cluster.BranchCount > 0
+								? cluster.SourceLocationSum / static_cast<float>(cluster.BranchCount)
+								: FVector::ZeroVector;
+
+							for (AActor* actor : cluster.CommonActors)
+							{
+								auto candidate = Cast<AFGBuildable>(actor);
+								if (!IsValid(candidate)) continue;
+								std::map<UFGFactoryConnectionComponent*, FComponentFilter> candidateInputs, candidateOutputs;
+								getFactoryConnectionComponents(candidate, candidateInputs, candidateOutputs);
+								const bool IsDistributionNode =
+									Cast<AFGBuildableConveyorAttachment>(candidate) != nullptr ||
+									Cast<AFGBuildableStorage>(candidate) != nullptr ||
+									commonInfoSubsystem->IsModularLoadBalancer(candidate);
+								if (!IsDistributionNode || candidateInputs.size() < 2 || candidateOutputs.empty()) continue;
+								const float distanceSquared = FVector::DistSquared(candidate->GetActorLocation(), averageSourceLocation);
+								if (distanceSquared >= closestDistanceSquared) continue;
+								for (const auto& outputEntry : candidateOutputs)
+								{
+									if (outputEntry.first->IsConnected())
+									{
+										commonConvergence = candidate;
+										convergenceOutput = outputEntry.first;
+										closestDistanceSquared = distanceSquared;
+										break;
+									}
+								}
+							}
+
+							if (commonConvergence && convergenceOutput && cluster.BranchCount > 1)
+							{
+								CollectSettings downstreamCollectSettings(collectSettings);
+								downstreamCollectSettings.SetConnector(convergenceOutput->GetConnection(), true);
+								downstreamCollectSettings.SetRequiredOutput(MAP_ITEM_FLOAT(), true);
+								downstreamCollectSettings.SetSeenActors(branchBaseSeenActors, true);
+								downstreamCollectSettings.SetLimitedThroughput(TNumericLimits<float>::Max(), true);
+								downstreamCollectSettings.SetIndent(collectSettings.GetIndent() + TEXT("        "), true);
+								downstreamCollectSettings.SetLevel(collectSettings.GetLevel() + 1, true);
+								collectOutput(commonInfoSubsystem, downstreamCollectSettings);
+								const float downstreamCapacity = downstreamCollectSettings.GetLimitedThroughput();
+								if (FMath::IsFinite(downstreamCapacity) && downstreamCapacity < TNumericLimits<float>::Max() / 2.0f)
+								{
+									clusterCapacity = FMath::Min(clusterCapacity, FMath::Max(0.0f, downstreamCapacity));
+								}
+								if (!downstreamCollectSettings.GetRequiredOutput().empty())
+								{
+									cluster.Sinks = downstreamCollectSettings.GetRequiredOutput();
+								}
+								for (const auto& seenEntry : downstreamCollectSettings.GetSeenActors())
+								{
+									if (branchBaseSeenActors.find(seenEntry.first) == branchBaseSeenActors.end())
+									{
+										cluster.AllActors.Add(seenEntry.first);
+									}
+								}
+							}
+
+							for (const auto& sinkEntry : cluster.Sinks)
+							{
+								collectSettings.GetRequiredOutput()[sinkEntry.first] += FMath::Max(0.0f, sinkEntry.second);
+							}
+							limitedThroughput += clusterCapacity;
+							for (AActor* actor : cluster.AllActors) collectSettings.GetSeenActors()[actor];
 						}
 					}
 
@@ -2184,6 +2699,8 @@ void AEfficiencyCheckerLogic2::handleManufacturer
 
 					if (!collectSettings.GetCustomInjectedInput())
 					{
+						float& producerRate = collectSettings.GetProducerRates()[manufacturer][item.ItemClass];
+						producerRate = FMath::Max(producerRate, itemAmountPerMinute);
 						collectSettings.GetInjectedInput()[item.ItemClass] += itemAmountPerMinute;
 					}
 				}
@@ -2376,6 +2893,8 @@ void AEfficiencyCheckerLogic2::handleExtractor
 
 		if (!collectSettings.GetCustomInjectedInput())
 		{
+			float& producerRate = collectSettings.GetProducerRates()[extractor][item];
+			producerRate = FMath::Max(producerRate, itemAmountPerMinute);
 			collectSettings.GetInjectedInput()[item] += itemAmountPerMinute;
 		}
 
@@ -2643,6 +3162,19 @@ void AEfficiencyCheckerLogic2::getPipeConnectionComponents
 		     )
 		)
 	{
+		// Junctions, wall/floor holes and the other passive pipeline attachments
+		// are bidirectional graph nodes. Their Producer/Consumer metadata can be
+		// temporarily asymmetric while networks are merged or rebuilt, especially
+		// across long pipelines. Never let that metadata hide one arm of a T or a
+		// floor connection from producer/consumer discovery. Pumps and valves keep
+		// their dedicated two-port handling elsewhere.
+		if (Cast<AFGBuildablePipelineAttachment>(buildable) &&
+			!Cast<AFGBuildablePipelinePump>(buildable))
+		{
+			anyDirectionComponents.Add(component);
+			continue;
+		}
+
 		// A neighbouring pump/valve must always be reachable from the pipe on
 		// either side. Its native Producer/Consumer metadata describes simulated
 		// flow direction, but must not prevent the checker from entering the actor
@@ -3403,7 +3935,7 @@ void AEfficiencyCheckerLogic2::handleFluidTeleport
 		localOutputs,
 		[&collectSettings](UFGPipeConnectionComponent* connection)
 		{
-			return IsValid(connection) && IsValid(resolvePipeConnection(connection)) &&
+			return IsValid(resolveDirectPipeConnection(connection)) &&
 				(collectSettings.GetSeenActors().size() == 1 ||
 				 connection != collectSettings.GetConnector());
 		}
@@ -3461,7 +3993,7 @@ void AEfficiencyCheckerLogic2::handleFluidTeleport
 			remoteOutputs,
 			[](UFGPipeConnectionComponent* connection)
 			{
-				return IsValid(connection) && IsValid(resolvePipeConnection(connection));
+				return IsValid(resolveDirectPipeConnection(connection));
 			}
 			);
 
@@ -3730,20 +4262,6 @@ void AEfficiencyCheckerLogic2::handleSmartSplitterComponents
 		}
 	}
 
-	if (collectForInput &&
-		std::find_if(
-			tempOutputComponents.begin(),
-			tempOutputComponents.end(),
-			[](const auto& entry)
-			{
-				return entry.second.allowedFiltered || !entry.second.allowedItems.IsEmpty();
-			}
-			) == tempOutputComponents.end())
-	{
-		// Nothing will flow through. Return
-		return;
-	}
-
 	// definedItems = definedItems.Difference(commonInfoSubsystem->noneItemDescriptors);
 
 	auto allFiltered = std::find_if(
@@ -3777,6 +4295,15 @@ void AEfficiencyCheckerLogic2::handleSmartSplitterComponents
 				if (collectSettings.GetCurrentFilter().allowedFiltered)
 				{
 					it.second.allowedItems = collectSettings.GetCurrentFilter().allowedItems.Intersect(definedItems);
+				}
+				else
+				{
+					// With only explicitly filtered outputs, an unrestricted incoming
+					// traversal must accept the union of those explicit descriptors.
+					// Leaving this set empty means "allow nothing" and prematurely
+					// stops the crawl before it reaches any producer, yielding a false
+					// Injected Input of zero even while items physically pass through.
+					it.second.allowedItems = definedItems;
 				}
 
 				if (it.second.allowedItems.IsEmpty())

@@ -66,6 +66,12 @@ public:
 	UFUNCTION(Server, WithValidation, Reliable, Category="EfficiencyCheckerRCO")
 	void RecalculateTeleportFrequencyRPC(AActor* TeleportEndpoint);
 
+	/** Changes the shared machine-status filters for one teleport frequency. */
+	UFUNCTION(Server, WithValidation, Reliable, Category="EfficiencyCheckerRCO")
+	void SetTeleportMachineStatusIncludeTypeRPC(
+		AActor* TeleportEndpoint,
+		UPARAM(meta = (Bitmask, BitmaskEnum = EMachineStatusIncludeType)) int32 IncludeType);
+
 	UFUNCTION(BlueprintCallable, Server, WithValidation, Reliable, Category="EfficiencyCheckerRCO", DisplayName="SetAutoUpdateMode")
 	virtual void PrimaryFirePressedPC(class AEfficiencyCheckerEquipment* efficiencyCheckerEquip, AFGBuildable* targetBuildable);
 

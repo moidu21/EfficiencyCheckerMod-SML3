@@ -8,6 +8,9 @@ AECMTeleportEfficiencyReplicator::AECMTeleportEfficiencyReplicator()
 	bAlwaysRelevant = true;
 	bNetLoadOnClient = true;
 	SetReplicateMovement(false);
+	// Gameplay actors (controller, pawn and nearby factories) must win actor
+	// discovery during a join. This actor carries display-only snapshots.
+	NetPriority = 0.5f;
 	SetNetUpdateFrequency(2.0f);
 	SetMinNetUpdateFrequency(0.5f);
 	PrimaryActorTick.bCanEverTick = false;
@@ -57,7 +60,6 @@ void AECMTeleportEfficiencyReplicator::UpsertSnapshot(
 	{
 		FTeleportEfficiencySnapshot& Added = Snapshots.Entries.Add_GetRef(Snapshot);
 		Snapshots.MarkItemDirty(Added);
-		ForceNetUpdate();
 		return;
 	}
 
@@ -66,7 +68,9 @@ void AECMTeleportEfficiencyReplicator::UpsertSnapshot(
 		!FMath::IsNearlyEqual(Existing->LimitedThroughput, Snapshot.LimitedThroughput, 0.01f) ||
 		!FMath::IsNearlyEqual(Existing->RequiredOutput, Snapshot.RequiredOutput, 0.01f) ||
 		Existing->ResourceForm != Snapshot.ResourceForm ||
-		Existing->Overflow != Snapshot.Overflow;
+		Existing->Overflow != Snapshot.Overflow ||
+		Existing->MachineStatusIncludeType != Snapshot.MachineStatusIncludeType ||
+		Existing->CalculationRevision != Snapshot.CalculationRevision;
 	if (!Changed)
 	{
 		return;
@@ -78,7 +82,46 @@ void AECMTeleportEfficiencyReplicator::UpsertSnapshot(
 	Existing->ReplicationID = ReplicationId;
 	Existing->ReplicationKey = ReplicationKey;
 	Snapshots.MarkItemDirty(*Existing);
+	// Do not force one actor update for every calculated frequency. The regular
+	// 2 Hz update batches every dirty FastArray entry into one delta.
+}
+
+bool AECMTeleportEfficiencyReplicator::SetMachineStatusIncludeType(
+	const ETeleportEfficiencyDomain Domain,
+	const int64 Frequency,
+	const int32 MachineStatusIncludeType)
+{
+	if (!HasAuthority())
+	{
+		return false;
+	}
+
+	FTeleportEfficiencySnapshot* Existing = Snapshots.Entries.FindByPredicate(
+		[Domain, Frequency](const FTeleportEfficiencySnapshot& Entry)
+		{
+			return Entry.Domain == Domain && Entry.Frequency == Frequency;
+		});
+	if (!Existing)
+	{
+		FTeleportEfficiencySnapshot& Added = Snapshots.Entries.AddDefaulted_GetRef();
+		Added.Domain = Domain;
+		Added.Frequency = Frequency;
+		Added.ResourceForm = Domain == ETeleportEfficiencyDomain::Item
+			? EResourceForm::RF_SOLID : EResourceForm::RF_LIQUID;
+		Added.MachineStatusIncludeType = MachineStatusIncludeType;
+		Snapshots.MarkItemDirty(Added);
+		ForceNetUpdate();
+		return true;
+	}
+
+	if (Existing->MachineStatusIncludeType == MachineStatusIncludeType)
+	{
+		return true;
+	}
+	Existing->MachineStatusIncludeType = MachineStatusIncludeType;
+	Snapshots.MarkItemDirty(*Existing);
 	ForceNetUpdate();
+	return true;
 }
 
 void AECMTeleportEfficiencyReplicator::RemoveSnapshotsNotIn(const TSet<uint64>& LiveKeys)
@@ -96,7 +139,6 @@ void AECMTeleportEfficiencyReplicator::RemoveSnapshotsNotIn(const TSet<uint64>& 
 	if (Removed > 0)
 	{
 		Snapshots.MarkArrayDirty();
-		ForceNetUpdate();
 	}
 }
 
@@ -106,6 +148,5 @@ void AECMTeleportEfficiencyReplicator::ClearSnapshots()
 	{
 		Snapshots.Entries.Empty();
 		Snapshots.MarkArrayDirty();
-		ForceNetUpdate();
 	}
 }

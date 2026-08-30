@@ -32,6 +32,17 @@ namespace
 			FVector::DistSquared(Player->GetActorLocation(), Checker->GetActorLocation()) <=
 				FMath::Square(5000.0f);
 	}
+
+	bool CanPlayerInteractWithTeleportEndpoint(
+		const UEfficiencyCheckerRCO* RCO,
+		const AActor* Endpoint)
+	{
+		const AFGCharacterPlayer* Player = RCO ? RCO->GetOwnerPlayerCharacter() : nullptr;
+		return IsValid(Player) && IsValid(Endpoint) &&
+			Player->GetWorld() == Endpoint->GetWorld() &&
+			FVector::DistSquared(Player->GetActorLocation(), Endpoint->GetActorLocation()) <=
+				FMath::Square(5000.0f);
+	}
 }
 
 void UEfficiencyCheckerRCO::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const
@@ -201,11 +212,7 @@ bool UEfficiencyCheckerRCO::SetMachineStatusIncludeTypeRPC_Validate(class AEffic
 
 void UEfficiencyCheckerRCO::RecalculateTeleportFrequencyRPC_Implementation(AActor* TeleportEndpoint)
 {
-	const AFGCharacterPlayer* Player = GetOwnerPlayerCharacter();
-	if (!IsValid(Player) || !IsValid(TeleportEndpoint) ||
-		Player->GetWorld() != TeleportEndpoint->GetWorld() ||
-		FVector::DistSquared(Player->GetActorLocation(), TeleportEndpoint->GetActorLocation()) >
-			FMath::Square(5000.0f))
+	if (!CanPlayerInteractWithTeleportEndpoint(this, TeleportEndpoint))
 	{
 		return;
 	}
@@ -221,6 +228,32 @@ bool UEfficiencyCheckerRCO::RecalculateTeleportFrequencyRPC_Validate(AActor*)
 {
 	// Invalid or stale replicated references are ignored by the implementation;
 	// never disconnect a client for a building dismantled in the same frame.
+	return true;
+}
+
+void UEfficiencyCheckerRCO::SetTeleportMachineStatusIncludeTypeRPC_Implementation(
+	AActor* TeleportEndpoint,
+	const int32 IncludeType)
+{
+	const int32 ValidMask =
+		TO_EMachineStatusIncludeType(EMachineStatusIncludeType::MSIT_All);
+	if (!CanPlayerInteractWithTeleportEndpoint(this, TeleportEndpoint) ||
+		(IncludeType & ~ValidMask) != 0)
+	{
+		return;
+	}
+
+	if (UECMTeleportEfficiencySubsystem* Subsystem =
+		TeleportEndpoint->GetWorld()->GetSubsystem<UECMTeleportEfficiencySubsystem>())
+	{
+		Subsystem->SetEndpointMachineStatusIncludeType(TeleportEndpoint, IncludeType);
+	}
+}
+
+bool UEfficiencyCheckerRCO::SetTeleportMachineStatusIncludeTypeRPC_Validate(
+	AActor*,
+	int32)
+{
 	return true;
 }
 
